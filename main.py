@@ -1,784 +1,1465 @@
 #!/usr/bin/env python3
-"""Cutest Cat Photo Contest entry: a procedural kitten portrait.
+"""Cutest Cat Photo Contest entry: a kitten in a woven basket reaching for a feather toy.
 
-Pure stdlib. Renders on a 2048 canvas, box-downsamples to 1024x1024,
-writes a PNG. Deterministic (fixed seed, no clock, no network).
+Pure stdlib procedural illustration. Renders at 2048x2048, box-downsamples to
+1024x1024, writes a PNG to /output/entry.png (fallback ./entry.png, ENTRY_OUT
+env override for local tests). Deterministic: fixed seed, no clock, no network.
 """
 import math
 import os
 import random
 import struct
+import sys
+import time
 import zlib
 
-S = 2            # supersample factor
-W = 1024 * S
-H = 1024 * S
+S = 2                      # supersample factor; authoring space is 1024
+W = H = 1024 * S
+rng = random.Random(20261206)
 
-buf = bytearray(W * H * 3)
-
-
-def clamp(v, lo=0.0, hi=1.0):
-    return lo if v < lo else hi if v > hi else v
+rows = [bytearray(W * 3) for _ in range(H)]
 
 
-def smooth(a, b, x):
-    t = clamp((x - a) / (b - a))
-    return t * t * (3.0 - 2.0 * t)
+def clamp(v, lo=0, hi=255):
+    return lo if v < lo else hi if v > hi else int(v)
 
 
-def put(x, y, r, g, b, a):
-    if a <= 0.0 or x < 0 or y < 0 or x >= W or y >= H:
-        return
-    i = (y * W + x) * 3
-    if a >= 1.0:
-        buf[i] = r
-        buf[i + 1] = g
-        buf[i + 2] = b
-    else:
-        ia = 1.0 - a
-        buf[i] = int(buf[i] * ia + r * a)
-        buf[i + 1] = int(buf[i + 1] * ia + g * a)
-        buf[i + 2] = int(buf[i + 2] * ia + b * a)
+def mix(c1, c2, t):
+    return (c1[0] + (c2[0] - c1[0]) * t,
+            c1[1] + (c2[1] - c1[1]) * t,
+            c1[2] + (c2[2] - c1[2]) * t)
 
 
-def fill_bg():
-    top = (255, 246, 231)
-    mid = (255, 233, 205)
-    bot = (255, 214, 181)
-    for y in range(H):
-        t = y / (H - 1)
-        if t < 0.55:
-            k = t / 0.55
-            r = int(top[0] + (mid[0] - top[0]) * k)
-            g = int(top[1] + (mid[1] - top[1]) * k)
-            b = int(top[2] + (mid[2] - top[2]) * k)
-        else:
-            k = (t - 0.55) / 0.45
-            r = int(mid[0] + (bot[0] - mid[0]) * k)
-            g = int(mid[1] + (bot[1] - mid[1]) * k)
-            b = int(mid[2] + (bot[2] - mid[2]) * k)
-        row = bytes((r, g, b)) * W
-        buf[y * W * 3:(y + 1) * W * 3] = row
-    # warm glow, centre-upper (row spans, quadratic falloff)
-    cx, cy, rad = 512 * S, 360 * S, 560 * S
-    inv = 1.0 / rad
-    for y in range(max(0, cy - rad), min(H, cy + rad)):
-        dyn = (y - cy) * inv
-        dy2 = dyn * dyn
-        if dy2 >= 1.0:
-            continue
-        half = int(rad * math.sqrt(1.0 - dy2))
-        base = y * W * 3
-        xa = max(0, cx - half); xb = min(W, cx + half)
-        dxn = (xa - cx) * inv
-        b = buf
-        for x in range(xa, xb):
-            fall = 1.0 - (dxn * dxn + dy2)
-            dxn += inv
-            a = 0.36 * fall * fall
-            i = base + x * 3
+def shade(c, f):
+    return (c[0] * f, c[1] * f, c[2] * f)
+
+
+def put(x, y, r, g, b, a=1.0):
+    """Blend one canvas pixel (canvas coords)."""
+    if 0 <= x < W and 0 <= y < H:
+        row = rows[y]
+        i = x * 3
+        if a >= 1.0:
+            row[i] = clamp(r); row[i + 1] = clamp(g); row[i + 2] = clamp(b)
+        elif a > 0.0:
             ia = 1.0 - a
-            b[i] = int(b[i] * ia + 255 * a)
-            b[i + 1] = int(b[i + 1] * ia + 252 * a)
-            b[i + 2] = int(b[i + 2] * ia + 238 * a)
-    # bokeh
-    bokeh = [
-        (120, 150, 70, 0.13), (905, 120, 54, 0.12), (960, 420, 84, 0.10),
-        (70, 470, 58, 0.11), (210, 90, 34, 0.14), (830, 250, 40, 0.12),
-        (95, 700, 44, 0.08), (945, 680, 50, 0.08),
-    ]
-    for (bx, by, br, ba) in bokeh:
-        ellipse(bx, by, br, br, (255, 255, 250), ba, soft=br * 0.55)
+            row[i] = clamp(row[i] * ia + r * a)
+            row[i + 1] = clamp(row[i + 1] * ia + g * a)
+            row[i + 2] = clamp(row[i + 2] * ia + b * a)
 
 
-def ellipse(cx, cy, rx, ry, color, alpha=1.0, soft=2.0, rot=0.0,
-            color2=None):
-    """Soft filled ellipse, row-span based. Coords in 1024-space.
-    color2 = centre colour for a radial blend (color is the rim)."""
-    cx *= S; cy *= S; rx *= S; ry *= S; soft *= S
+_disc_cache = {}
+
+
+def _disc_rows(rad, soft):
+    """Disc mask as [(dy, dx0, [alpha factors...]), ...] for fast stamping."""
+    key = (round(rad * 2), round(soft * 20))
+    m = _disc_cache.get(key)
+    if m is not None:
+        return m
+    r = int(math.ceil(rad))
+    rows_m = []
+    r2 = rad * rad
+    for dy in range(-r, r + 1):
+        hw = math.sqrt(max(0.0, r2 - dy * dy))
+        dx0 = int(math.ceil(-hw))
+        fs = []
+        for dx in range(dx0, int(math.floor(hw)) + 1):
+            f = 1.0
+            if soft > 0.0:
+                d = math.sqrt(dx * dx + dy * dy) / rad
+                if d > 1.0 - soft:
+                    f = (1.0 - d) / soft
+            fs.append(f)
+        if fs:
+            rows_m.append((dy, dx0, fs))
+    _disc_cache[key] = rows_m
+    return rows_m
+
+
+def stamp(cx, cy, rad, color, a=1.0, soft=0.0):
+    """Filled disc in canvas coords; soft>0 feathers the rim."""
     cr, cg, cb = color
-    grad = color2 is not None
-    if grad:
-        c2r, c2g, c2b = color2
-    edge = soft / min(rx, ry)
-    e_in = (1.0 - edge) ** 2
-    e_out = (1.0 + edge) ** 2
-    e_span = 1.0 / (e_out - e_in)
-    inv_rx = 1.0 / rx; inv_ry = 1.0 / ry
-    solid = (alpha >= 0.999) and not grad
-    row_bytes = bytes((cr, cg, cb)) if solid else None
-    b = buf
-    if rot:
-        cs = math.cos(rot); sn = math.sin(rot)
-        reach = max(rx, ry) + soft + 2
-        y0 = max(0, int(cy - reach)); y1 = min(H, int(cy + reach) + 1)
-        qa = cs * cs * inv_rx * inv_rx + sn * sn * inv_ry * inv_ry
-        for y in range(y0, y1):
-            py = y - cy
-            qb = 2.0 * py * cs * sn * (inv_rx * inv_rx - inv_ry * inv_ry)
-            qc = py * py * (sn * sn * inv_rx * inv_rx
-                            + cs * cs * inv_ry * inv_ry) - e_out
-            disc = qb * qb - 4.0 * qa * qc
-            if disc < 0:
-                continue
-            sq = math.sqrt(disc)
-            xa = max(0, int(cx + (-qb - sq) / (2.0 * qa)))
-            xb = min(W, int(cx + (-qb + sq) / (2.0 * qa)) + 1)
-            base = y * W * 3
-            for x in range(xa, xb):
-                px = x - cx
-                lx = px * cs + py * sn
-                ly = -px * sn + py * cs
-                d2 = (lx * inv_rx) ** 2 + (ly * inv_ry) ** 2
-                if d2 > e_out:
-                    continue
-                if d2 <= e_in:
-                    a = alpha
-                else:
-                    t = (d2 - e_in) * e_span
-                    a = alpha * (1.0 - t * t * (3.0 - 2.0 * t))
-                if a <= 0.003:
-                    continue
-                if grad:
-                    d = math.sqrt(d2)
-                    k = d if d < 1.0 else 1.0
-                    r = int(c2r + (cr - c2r) * k)
-                    g = int(c2g + (cg - c2g) * k)
-                    bb = int(c2b + (cb - c2b) * k)
-                else:
-                    r, g, bb = cr, cg, cb
-                i = base + x * 3
-                if a >= 0.999:
-                    b[i] = r; b[i + 1] = g; b[i + 2] = bb
-                else:
-                    ia = 1.0 - a
-                    b[i] = int(b[i] * ia + r * a)
-                    b[i + 1] = int(b[i + 1] * ia + g * a)
-                    b[i + 2] = int(b[i + 2] * ia + bb * a)
-        return
-    y0 = max(0, int(cy - ry - soft - 1)); y1 = min(H, int(cy + ry + soft + 1))
-    for y in range(y0, y1):
-        dyn = (y - cy) * inv_ry
-        dy2 = dyn * dyn
-        if dy2 > e_out:
+    cxi = int(round(cx)); cyi = int(round(cy))
+    for (dy, dx0, fs) in _disc_rows(rad, soft):
+        y = cyi + dy
+        if y < 0 or y >= H:
             continue
-        half = rx * math.sqrt(max(0.0, e_out - dy2))
-        xa = max(0, int(cx - half)); xb = min(W, int(cx + half) + 1)
-        base = y * W * 3
-        if solid and dy2 < e_in:
-            hin = rx * math.sqrt(e_in - dy2)
-            ia_ = max(0, int(cx - hin)); ib_ = min(W, int(cx + hin))
-            if ib_ > ia_:
-                buf[base + ia_ * 3:base + ib_ * 3] = row_bytes * (ib_ - ia_)
-            spans = [(xa, ia_), (ib_, xb)]
+        row = rows[y]
+        x_start = cxi + dx0
+        if 0 <= x_start and x_start + len(fs) <= W:
+            i = x_start * 3
+            for f in fs:
+                aa = a * f
+                if aa > 0.003:
+                    ia = 1.0 - aa
+                    row[i] = int(row[i] * ia + cr * aa)
+                    row[i + 1] = int(row[i + 1] * ia + cg * aa)
+                    row[i + 2] = int(row[i + 2] * ia + cb * aa)
+                i += 3
+            continue
+        k0 = 0
+        k1 = len(fs)
+        if x_start < 0:
+            k0 = -x_start
+            x_start = 0
+        if x_start + (k1 - k0) > W:
+            k1 = k0 + (W - x_start)
+        base = x_start * 3
+        for k in range(k0, k1):
+            aa = a * fs[k]
+            if aa <= 0.003:
+                continue
+            i = base + (k - k0) * 3
+            ia = 1.0 - aa
+            row[i] = int(row[i] * ia + cr * aa)
+            row[i + 1] = int(row[i + 1] * ia + cg * aa)
+            row[i + 2] = int(row[i + 2] * ia + cb * aa)
+
+
+def disc_fill(cx, cy, rad, color, a=1.0, soft=0.08):
+    """Large disc via row spans (canvas coords); interior written in bulk."""
+    cr, cg, cb = color
+    cxi = int(round(cx)); cyi = int(round(cy))
+    r = int(math.ceil(rad))
+    feather = max(1.0, soft * rad)
+    solid = bytes((clamp(cr), clamp(cg), clamp(cb)))
+    for dy in range(-r, r + 1):
+        y = cyi + dy
+        if y < 0 or y >= H:
+            continue
+        hw = math.sqrt(max(0.0, rad * rad - dy * dy))
+        x0 = int(math.ceil(cxi - hw)); x1 = int(math.floor(cxi + hw))
+        if x1 < 0 or x0 >= W:
+            continue
+        x0 = max(0, x0); x1 = min(W - 1, x1)
+        row = rows[y]
+        if a >= 1.0:
+            xi0 = x0; xi1 = x1
+            # feather the span ends horizontally (good approx for small soft)
+            while xi0 <= xi1 and (cxi - xi0) > hw - feather:
+                dx = xi0 - cxi
+                aa = min(1.0, (hw - abs(dx)) / feather + 0.3)
+                i = xi0 * 3
+                ia = 1.0 - aa
+                row[i] = int(row[i] * ia + cr * aa)
+                row[i + 1] = int(row[i + 1] * ia + cg * aa)
+                row[i + 2] = int(row[i + 2] * ia + cb * aa)
+                xi0 += 1
+            while xi1 >= xi0 and (xi1 - cxi) > hw - feather:
+                dx = xi1 - cxi
+                aa = min(1.0, (hw - abs(dx)) / feather + 0.3)
+                i = xi1 * 3
+                ia = 1.0 - aa
+                row[i] = int(row[i] * ia + cr * aa)
+                row[i + 1] = int(row[i + 1] * ia + cg * aa)
+                row[i + 2] = int(row[i + 2] * ia + cb * aa)
+                xi1 -= 1
+            if xi1 >= xi0:
+                row[xi0 * 3:(xi1 + 1) * 3] = solid * (xi1 - xi0 + 1)
         else:
-            spans = [(xa, xb)]
-        for (sa, sb) in spans:
-            dxn = (sa - cx) * inv_rx
-            for x in range(sa, sb):
-                d2 = dxn * dxn + dy2
-                dxn += inv_rx
-                if d2 > e_out:
+            for x in range(x0, x1 + 1):
+                dx = x - cxi
+                aa = a * min(1.0, (hw - abs(dx)) / feather + 0.25)
+                if aa <= 0.003:
                     continue
-                if d2 <= e_in:
-                    a = alpha
-                else:
-                    t = (d2 - e_in) * e_span
-                    a = alpha * (1.0 - t * t * (3.0 - 2.0 * t))
-                if a <= 0.003:
-                    continue
-                if grad:
-                    d = math.sqrt(d2)
-                    k = d if d < 1.0 else 1.0
-                    r = int(c2r + (cr - c2r) * k)
-                    g = int(c2g + (cg - c2g) * k)
-                    bb = int(c2b + (cb - c2b) * k)
-                else:
-                    r, g, bb = cr, cg, cb
-                i = base + x * 3
-                if a >= 0.999:
-                    b[i] = r; b[i + 1] = g; b[i + 2] = bb
-                else:
-                    ia = 1.0 - a
-                    b[i] = int(b[i] * ia + r * a)
-                    b[i + 1] = int(b[i + 1] * ia + g * a)
-                    b[i + 2] = int(b[i + 2] * ia + bb * a)
+                i = x * 3
+                ia = 1.0 - aa
+                row[i] = int(row[i] * ia + cr * aa)
+                row[i + 1] = int(row[i + 1] * ia + cg * aa)
+                row[i + 2] = int(row[i + 2] * ia + cb * aa)
 
 
-def stamp(cx, cy, rad, color, alpha):
-    """Soft round brush stamp (1024-space coords)."""
-    cx *= S; cy *= S; rad *= S
-    soft = rad * 0.5 + 1.2
-    r_out = rad + soft
-    r_in2 = max(0.0, rad - soft) ** 2
-    r_out2 = r_out * r_out
+def polyline(pts, width, color, a=1.0, soft=0.35):
+    """Stroke a polyline (authoring coords) by stamping discs along it."""
+    rad = width * S * 0.5
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        x0 *= S; y0 *= S; x1 *= S; y1 *= S
+        dist = math.hypot(x1 - x0, y1 - y0)
+        steps = max(1, int(dist / max(1.0, rad * 1.05)))
+        for k in range(steps + 1):
+            t = k / steps
+            stamp(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, rad, color, a, soft)
+
+
+def curve_pts(p0, p1, p2, n=24):
+    pts = []
+    for k in range(n + 1):
+        t = k / n
+        u = 1 - t
+        pts.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                    u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+    return pts
+
+
+def soft_ellipse(cx, cy, rx, ry, color, amax, power=1.6):
+    """Radial-falloff ellipse in authoring coords (shadows, blush, glow)."""
+    cx *= S; cy *= S; rx *= S; ry *= S
     cr, cg, cb = color
-    y0 = max(0, int(cy - r_out)); y1 = min(H, int(cy + r_out) + 1)
-    for y in range(y0, y1):
-        dy = y - cy
-        dy2 = dy * dy
-        if dy2 > r_out2:
+    irx = 1.0 / rx; iry = 1.0 / ry
+    y0 = max(0, int(cy - ry)); y1 = min(H - 1, int(cy + ry))
+    for y in range(y0, y1 + 1):
+        ny = (y - cy) * iry
+        ny2 = ny * ny
+        if ny2 >= 1.0:
             continue
-        half = math.sqrt(r_out2 - dy2)
-        xa = max(0, int(cx - half)); xb = min(W, int(cx + half) + 1)
-        base = y * W * 3
-        for x in range(xa, xb):
-            dx = x - cx
-            d2 = dx * dx + dy2
-            if d2 <= r_in2:
-                a = alpha
-            elif d2 >= r_out2:
+        hw = rx * math.sqrt(1.0 - ny2)
+        x0 = max(0, int(cx - hw)); x1 = min(W - 1, int(cx + hw))
+        row = rows[y]
+        nx = (x0 - cx) * irx
+        nx2 = nx * nx
+        dnx2 = 2 * nx * irx + irx * irx
+        irx2 = irx * irx
+        for x in range(x0, x1 + 1):
+            q = nx2 + ny2
+            nx2 += dnx2
+            dnx2 += 2 * irx2
+            if q >= 1.0:
                 continue
-            else:
-                a = alpha * (r_out - math.sqrt(d2)) / (2.0 * soft)
+            t = 1.0 - q
+            a = amax * t * t * (3.0 - 2.0 * t)
             if a <= 0.003:
                 continue
-            i = base + x * 3
-            if a >= 0.999:
-                buf[i] = cr; buf[i + 1] = cg; buf[i + 2] = cb
+            i = x * 3
+            ia = 1.0 - a
+            row[i] = int(row[i] * ia + cr * a)
+            row[i + 1] = int(row[i + 1] * ia + cg * a)
+            row[i + 2] = int(row[i + 2] * ia + cb * a)
+
+
+def ellipse_fill(cx, cy, rx, ry, color, a=1.0, rot=0.0):
+    """Solid (optionally rotated) ellipse in authoring coords, AA rim."""
+    cx *= S; cy *= S; rx *= S; ry *= S
+    cr, cg, cb = color
+    cs = math.cos(rot); sn = math.sin(rot)
+    irx = 1.0 / rx; iry = 1.0 / ry
+    ext = (rx if rx > ry else ry) * 1.45
+    y0 = max(0, int(cy - ext)); y1 = min(H - 1, int(cy + ext))
+    # per-row x-interval from the ellipse quadratic in dx:
+    # lx = (dx*cs + dy*sn)*irx = p*dx + q ; ly = (-dx*sn + dy*cs)*iry = r*dx + s
+    p = cs * irx; r_ = -sn * iry
+    qa = p * p + r_ * r_
+    for y in range(y0, y1 + 1):
+        dy = y - cy
+        q_ = dy * sn * irx
+        s_ = dy * cs * iry
+        qb = 2 * (p * q_ + r_ * s_)
+        qc = q_ * q_ + s_ * s_ - 1.06
+        disc = qb * qb - 4 * qa * qc
+        if disc < 0:
+            continue
+        sq = math.sqrt(disc)
+        dx_lo = (-qb - sq) / (2 * qa)
+        dx_hi = (-qb + sq) / (2 * qa)
+        x0 = max(0, int(math.ceil(cx + dx_lo)))
+        x1 = min(W - 1, int(math.floor(cx + dx_hi)))
+        row = rows[y]
+        for x in range(x0, x1 + 1):
+            dx = x - cx
+            lx = (dx * cs + dy * sn) * irx
+            ly = (-dx * sn + dy * cs) * iry
+            q = lx * lx + ly * ly
+            if q > 1.06:
+                continue
+            aa = 0.5 + (1.0 - q) * 14.0
+            aa = a * (1.0 if aa > 1 else 0.0 if aa < 0 else aa)
+            if aa <= 0.003:
+                continue
+            i = x * 3
+            ia = 1.0 - aa
+            row[i] = int(row[i] * ia + cr * aa)
+            row[i + 1] = int(row[i + 1] * ia + cg * aa)
+            row[i + 2] = int(row[i + 2] * ia + cb * aa)
+
+
+# ---------------------------------------------------------------- background
+def draw_background():
+    bg = [bytearray(1024 * 3) for _ in range(1024)]
+    wall_top = (246, 226, 192)
+    wall_bot = (238, 206, 156)
+    floor_top = (205, 150, 100)
+    floor_bot = (172, 118, 70)
+    glow_c = (255, 246, 222)
+    plant_c = (134, 176, 111)
+    plant_d = (102, 146, 86)
+    plants = [(880, 118, 170, 138, 0.17), (962, 214, 132, 112, 0.15),
+              (798, 204, 106, 90, 0.12), (928, 52, 122, 92, 0.14),
+              (1010, 330, 100, 104, 0.10)]
+    bokehs = [(150, 300, 34, 0.07), (88, 522, 22, 0.06), (942, 424, 28, 0.06),
+              (858, 562, 18, 0.05), (212, 642, 16, 0.05), (60, 150, 26, 0.06)]
+    glow_dx2 = [(x - 170) * (x - 170) for x in range(1024)]
+    vig_dx2 = [(x - 512) * (x - 512) for x in range(1024)]
+    for y in range(1024):
+        row = bg[y]
+        if y < 778:
+            base = mix(wall_top, wall_bot, y / 800.0)
+        elif y < 824:
+            base = mix(wall_bot, floor_top, (y - 778) / 46.0)
+        else:
+            base = mix(floor_top, floor_bot, (y - 824) / 200.0)
+        br, bgc, bb = base
+        g_dy = y - 130
+        g_dy2 = g_dy * g_dy
+        v_dy = y - 470
+        v_dy2 = v_dy * v_dy
+        for x in range(1024):
+            r, g, b = br, bgc, bb
+            # window glow, top-left (squared-distance falloff, no sqrt)
+            u = (glow_dx2[x] + g_dy2) / 250000.0
+            if u < 1.0:
+                t = 0.36 * (1.0 - u) * (1.0 - u)
+                r += (glow_c[0] - r) * t; g += (glow_c[1] - g) * t; b += (glow_c[2] - b) * t
+            # vignette
+            vd2 = (vig_dx2[x] + v_dy2) / 532900.0
+            if vd2 > 0.30:
+                t = (vd2 - 0.30) / 0.75
+                t = 1.0 if t > 1 else t
+                f = 1.0 - 0.22 * t * t * (3.0 - 2.0 * t)
+                r *= f; g *= f; b *= f
+            i = x * 3
+            row[i] = int(r); row[i + 1] = int(g); row[i + 2] = int(b)
+    # blurred plant blobs, top-right (separate pass over each blob bbox)
+    for (px, py, prx, pry, pa) in plants:
+        irx = 1.0 / prx; iry = 1.0 / pry
+        for y in range(max(0, py - pry), min(1024, py + pry + 1)):
+            ny = (y - py) * iry
+            ny2 = ny * ny
+            if ny2 >= 1.0:
+                continue
+            hw = prx * math.sqrt(1.0 - ny2)
+            row = bg[y]
+            for x in range(max(0, int(px - hw)), min(1024, int(px + hw) + 1)):
+                nx = (x - px) * irx
+                q = nx * nx + ny2
+                if q >= 1.0:
+                    continue
+                t = 1.0 - q
+                a = pa * t * t * (3.0 - 2.0 * t)
+                i = x * 3
+                row[i] = int(row[i] * (1 - a) + plant_c[0] * a)
+                row[i + 1] = int(row[i + 1] * (1 - a) + plant_c[1] * a)
+                row[i + 2] = int(row[i + 2] * (1 - a) + plant_c[2] * a)
+                if q < 0.35:
+                    a2 = 0.09 * (1.0 - q / 0.35)
+                    row[i] = int(row[i] * (1 - a2) + plant_d[0] * a2)
+                    row[i + 1] = int(row[i + 1] * (1 - a2) + plant_d[1] * a2)
+                    row[i + 2] = int(row[i + 2] * (1 - a2) + plant_d[2] * a2)
+    # bokeh
+    for (px, py, pr, pa) in bokehs:
+        pr2 = pr * pr
+        for y in range(max(0, py - pr), min(1024, py + pr + 1)):
+            dy = y - py
+            row = bg[y]
+            for x in range(max(0, px - pr), min(1024, px + pr + 1)):
+                dx = x - px
+                d2 = dx * dx + dy * dy
+                if d2 >= pr2:
+                    continue
+                t = pa * min(1.0, (1.0 - d2 / pr2) * 2.2)
+                i = x * 3
+                row[i] = int(row[i] * (1 - t) + 255 * t)
+                row[i + 1] = int(row[i + 1] * (1 - t) + 250 * t)
+                row[i + 2] = int(row[i + 2] * (1 - t) + 236 * t)
+    # expand 1024 -> 2048 by pixel doubling (background is soft)
+    for y in range(1024):
+        src = memoryview(bg[y])
+        er = bytearray(W * 3)
+        mv = memoryview(er)
+        for c in range(3):
+            mv[c::6] = src[c::3]
+            mv[c + 3::6] = src[c::3]
+        rows[2 * y] = er
+        rows[2 * y + 1] = bytearray(er)
+
+
+# ---------------------------------------------------------------- rug/basket
+def draw_rug():
+    cx, cy, rx, ry = 512 * S, 888 * S, 438 * S, 100 * S
+    inner = (222, 158, 140)
+    outer = (192, 118, 100)
+    irx = 1.0 / rx; iry = 1.0 / ry
+    y0 = int(cy - ry); y1 = int(cy + ry)
+    for y in range(max(0, y0), min(H, y1 + 1)):
+        ny = (y - cy) * iry
+        ny2 = ny * ny
+        if ny2 >= 1.0:
+            continue
+        hw = rx * math.sqrt(1.0 - ny2)
+        row = rows[y]
+        x0 = int(cx - hw); x1 = int(cx + hw)
+        nx = (x0 - cx) * irx
+        for x in range(max(0, x0), min(W, x1 + 1)):
+            q2 = nx * nx + ny2
+            nx += irx
+            t = q2 * (0.72 + 0.28 * q2)
+            cr = inner[0] + (outer[0] - inner[0]) * t
+            cg = inner[1] + (outer[1] - inner[1]) * t
+            cb = inner[2] + (outer[2] - inner[2]) * t
+            if 0.72 < q2 < 0.84:
+                cr *= 0.95; cg *= 0.95; cb *= 0.95
+            aa = 0.5 + (1.0 - q2) * 16.0
+            aa = 1.0 if aa > 1 else 0.0 if aa < 0 else aa
+            i = x * 3
+            ia = 1.0 - aa
+            row[i] = int(row[i] * ia + cr * aa)
+            row[i + 1] = int(row[i + 1] * ia + cg * aa)
+            row[i + 2] = int(row[i + 2] * ia + cb * aa)
+    soft_ellipse(512, 902, 362, 72, (122, 74, 52), 0.34, 1.4)
+
+
+def basket_half_width(y):
+    """Authoring-space half width of basket body at height y."""
+    t = min(1.0, max(0.0, (y - 705) / 200.0))
+    hw = 332 - 84 * t ** 1.25
+    if t > 0.84:
+        u = (t - 0.84) / 0.16
+        hw -= 34 * u * u
+    return hw
+
+
+def draw_basket_body():
+    band_a = (198, 145, 84)
+    band_b = (170, 116, 62)
+    stake_hi = (218, 168, 104)
+    stake_lo = (138, 94, 50)
+    # per-column stake tables (two parities), stake colour pre-mixed,
+    # plus a weave-undulation table so bands ripple over/under the stakes
+    stake_tables = []
+    und_tables = []
+    for off in (0.0, 23.0):
+        tab = []
+        und = []
+        for x in range(W):
+            xa = x / S
+            phase = (xa + off) % 46.0
+            sidx = int((xa + off) // 46.0)
+            sw = 19.0 + 5.0 * ((sidx * 29) % 7) / 6.0
+            if phase < sw:
+                sf = 1.0 - abs(phase - sw * 0.5) / (sw * 0.5)
+                tab.append(mix(stake_lo, stake_hi, sf ** 1.4))
             else:
-                ia = 1.0 - a
-                buf[i] = int(buf[i] * ia + cr * a)
-                buf[i + 1] = int(buf[i + 1] * ia + cg * a)
-                buf[i + 2] = int(buf[i + 2] * ia + cb * a)
+                tab.append(None)
+            und.append(math.sin((xa + off) / 46.0 * math.tau))
+        stake_tables.append(tab)
+        und_tables.append(und)
+    band_jitter = [0.97, 1.03, 0.99, 1.02, 0.96, 1.01, 1.04, 0.98]
+    stake_jitter = [0.93 + 0.14 * ((k * 37) % 10) / 9.0 for k in range(64)]
+    y_top, y_bot = 700, 908
+    for yy in range(y_top * S, y_bot * S):
+        y = yy / S
+        hw = basket_half_width(y)
+        ihw = 1.0 / hw
+        band = int((y - 705) // 27)
+        bt = ((y - 705) % 27) / 27.0
+        base = band_a if band % 2 == 0 else band_b
+        bf = (1.05 - 0.18 * bt ** 1.6) * band_jitter[band % 8]
+        bf *= 1.0 - 0.10 * min(1.0, max(0.0, (y - 705) / 200.0))
+        if bt > 0.90:
+            bf *= 0.84
+        tab = stake_tables[band % 2]
+        und = und_tables[band % 2]
+        usgn = 0.05 if band % 2 == 0 else -0.05
+        over = 0.60 if band % 2 == 0 else 0.36
+        row = rows[yy]
+        x0 = int((512 - hw) * S); x1 = int((512 + hw) * S)
+        br, bgc, bb = base[0] * bf, base[1] * bf, base[2] * bf
+        off = 23.0 if band % 2 else 0.0
+        for x in range(max(0, x0), min(W, x1 + 1)):
+            xa = x / S
+            u = (xa - 512) * ihw
+            if u < 0:
+                u = -u
+            edge = (1.0 - 0.18 * u * u * u + 0.05 * (1.0 - u)) * (1.0 + usgn * und[x])
+            cr, cg, cb = br * edge, bgc * edge, bb * edge
+            sc = tab[x]
+            if sc is not None:
+                sidx = int((xa + off) // 46.0)
+                sj = stake_jitter[(sidx * 31 + band * 17) % 64]
+                sf2 = bf * edge * sj
+                cr += (sc[0] * sf2 - cr) * over
+                cg += (sc[1] * sf2 - cg) * over
+                cb += (sc[2] * sf2 - cb) * over
+            i = x * 3
+            row[i] = 255 if (v := int(cr)) > 255 else v
+            row[i + 1] = 255 if (v := int(cg)) > 255 else v
+            row[i + 2] = 255 if (v := int(cb)) > 255 else v
+    # bottom rounding shadow
+    soft_ellipse(512, 900, 250, 26, (110, 72, 38), 0.35, 1.2)
 
 
-def bez(p0, p1, p2, t):
-    u = 1.0 - t
-    return (u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
-            u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1])
+def draw_rim(front_only=False):
+    cx, cy = 512 * S, 705 * S
+    orx, ory = 340 * S, 68 * S
+    irx, iry = 300 * S, 46 * S
+    iorx = 1.0 / orx; iory = 1.0 / ory
+    iirx = 1.0 / irx; iiry = 1.0 / iry
+    top_c = (224, 174, 106)
+    mid_c = (200, 146, 84)
+    bot_c = (154, 104, 54)
+    y0 = int(cy - ory); y1 = int(cy + ory)
+    if front_only:
+        y0 = int(cy)
+    for y in range(max(0, y0), min(H, y1 + 1)):
+        row = rows[y]
+        ny = (y - cy) * iory
+        ny2 = ny * ny
+        if ny2 > 1.04:
+            continue
+        hw = orx * math.sqrt(max(0.0, 1.04 - ny2))
+        x0 = max(0, int(cx - hw)); x1 = min(W - 1, int(cx + hw))
+        v = 0.5 + ny * 0.5
+        if v < 0.7:
+            t = v * 1.4
+            br = top_c[0] + (mid_c[0] - top_c[0]) * t
+            bgc = top_c[1] + (mid_c[1] - top_c[1]) * t
+            bb = top_c[2] + (mid_c[2] - top_c[2]) * t
+        else:
+            t = (v - 0.7) / 0.3
+            br = mid_c[0] + (bot_c[0] - mid_c[0]) * t
+            bgc = mid_c[1] + (bot_c[1] - mid_c[1]) * t
+            bb = mid_c[2] + (bot_c[2] - mid_c[2]) * t
+        hi = 0.45 if ny < -0.55 else 0.0
+        for x in range(x0, x1 + 1):
+            nx = (x - cx) * iorx
+            qo = nx * nx + ny2
+            if qo > 1.04:
+                continue
+            qix = (x - cx) * iirx; qiy = (y - cy) * iiry
+            qi = qix * qix + qiy * qiy
+            if qi < 0.94:
+                continue
+            cr, cg, cb = br, bgc, bb
+            if hi and qo > 0.80:
+                cr += (242 - cr) * hi; cg += (200 - cg) * hi; cb += (134 - cb) * hi
+            xa = x / S
+            if ((xa + 6) % 34) < 3.0:
+                cr *= 0.93; cg *= 0.93; cb *= 0.93
+            a1 = 0.5 + (1.0 - qo) * 22.0
+            a1 = 1.0 if a1 > 1 else 0.0 if a1 < 0 else a1
+            a2 = 0.5 + (qi - 0.94) * 22.0
+            a2 = 1.0 if a2 > 1 else 0.0 if a2 < 0 else a2
+            aa = a1 * a2
+            if aa <= 0.003:
+                continue
+            i = x * 3
+            ia = 1.0 - aa
+            row[i] = int(row[i] * ia + cr * aa)
+            row[i + 1] = int(row[i + 1] * ia + cg * aa)
+            row[i + 2] = int(row[i + 2] * ia + cb * aa)
 
 
-def stroke_bez(p0, p1, p2, width, color, alpha, taper=0.0):
-    length = math.dist(p0, p1) + math.dist(p1, p2)
-    steps = max(8, int(length / max(1.1, width * 0.5)))
-    for i in range(steps + 1):
-        t = i / steps
-        x, y = bez(p0, p1, p2, t)
-        w = width * (1.0 - taper * abs(t - 0.5) * 2.0) if taper else width
-        stamp(x, y, max(0.7, w * 0.5), color, alpha)
-
-
-def stroke_line(p0, p1, width, color, alpha):
-    steps = max(6, int(math.dist(p0, p1) / max(1.1, width * 0.5)))
-    for i in range(steps + 1):
-        t = i / steps
-        stamp(p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t,
-              max(0.7, width * 0.5), color, alpha)
-
-
-def stroke_arc(cx, cy, rx, ry, a0, a1, width, color, alpha):
-    steps = max(16, int(abs(a1 - a0) * max(rx, ry) / max(1.1, width * 0.5)))
-    for i in range(steps + 1):
-        t = i / steps
-        ang = a0 + (a1 - a0) * t
-        stamp(cx + rx * math.cos(ang), cy + ry * math.sin(ang),
-              max(0.7, width * 0.5), color, alpha)
-
-
-# ---- palette ----
-FUR = (255, 241, 219)
-FUR_SH = (240, 210, 170)
-GINGER = (240, 164, 92)
-GINGER_D = (216, 126, 56)
-TABBY = (196, 106, 44)
-PINK = (250, 171, 187)
-PINK_D = (242, 132, 158)
-BROWN = (146, 92, 66)
-
-HCX, HCY, HRX, HRY = 512.0, 478.0, 330.0, 302.0
-
-
-def head_d(x, y):
-    """Normalised head distance: cheeks widened, chin flattened."""
-    widen = 1.0 + 0.08 * math.exp(-(((y - 565.0) / 125.0) ** 2))
-    dx = (x - HCX) / (HRX * widen)
-    dy = (y - HCY) / HRY
-    if dy > 0:
-        dy = dy * (1.0 - 0.13 * dy * dy)
-    return math.sqrt(dx * dx + dy * dy), dy
-
-
-def draw_ears():
-    # soft shadow behind head
-    ellipse(512, 512, 345, 308, (214, 160, 120), 0.15, soft=46)
-    # triangular kitten ears: tall ellipse + closely nested tip
+def draw_bow():
+    pink = (242, 139, 168)
+    pink_d = (219, 104, 140)
+    pink_l = (252, 176, 196)
+    # tails
     for sgn in (-1, 1):
-        bx = HCX + sgn * 206
-        ellipse(bx, 222, 82, 128, GINGER_D, 1.0, soft=3, rot=sgn * 0.34,
-                color2=GINGER)
-        ellipse(bx + sgn * 26, 150, 40, 58, GINGER_D, 1.0, soft=3,
-                rot=sgn * 0.34, color2=GINGER)
-        # inner ear
-        ellipse(bx + sgn * 10, 238, 40, 70, PINK_D, 0.95, soft=4,
-                rot=sgn * 0.34, color2=PINK)
+        pts = [(512 + 6 * sgn, 800), (512 + 30 * sgn, 836), (512 + 12 * sgn, 842), (512 + 2 * sgn, 816)]
+        for yy in range(798 * S, 846 * S):
+            y = yy / S
+            xs = []
+            for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+                if (ay <= y < by) or (by <= y < ay):
+                    xs.append(ax + (bx - ax) * (y - ay) / (by - ay))
+            if len(xs) >= 2:
+                row = rows[yy]
+                xa, xb = int(min(xs) * S), int(max(xs) * S)
+                col = shade(pink, 0.94)
+                seg = bytes((clamp(col[0]), clamp(col[1]), clamp(col[2]))) * (xb - xa + 1)
+                row[xa * 3:(xb + 1) * 3] = seg
+    ellipse_fill(476, 786, 36, 21, pink, 1.0, rot=0.42)
+    ellipse_fill(548, 786, 36, 21, pink, 1.0, rot=-0.42)
+    ellipse_fill(472, 780, 20, 10, pink_l, 0.55, rot=0.42)
+    ellipse_fill(552, 780, 20, 10, pink_l, 0.55, rot=-0.42)
+    ellipse_fill(512, 790, 14, 13, pink_d, 1.0)
+    ellipse_fill(508, 786, 6, 5, pink_l, 0.7)
 
 
-def cap_edge(x):
-    side_lift = 44.0 * (((x - HCX) / HRX) ** 2)
-    return (302.0 + 11.0 * math.sin(x * 0.017 + 0.6)
-            + 7.0 * math.sin(x * 0.043 + 1.9)
-            + 4.0 * math.sin(x * 0.093 + 0.2)
-            + 6.0 * math.sin(x * 0.006 + 2.4) - side_lift)
+# ---------------------------------------------------------------- tail
+def draw_tail():
+    pts = [(812, 694), (878, 752), (902, 824), (868, 884), (812, 876), (792, 836)]
+    # sample a smooth path through the points (Catmull-Rom)
+    path = []
+    ext = [pts[0]] + pts + [pts[-1]]
+    for k in range(len(ext) - 3):
+        p0, p1, p2, p3 = ext[k:k + 4]
+        for j in range(16):
+            t = j / 16.0
+            t2 = t * t; t3 = t2 * t
+            x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+            y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+            path.append((x, y))
+    cream = (250, 238, 214)
+    ginger = (232, 147, 63)
+    n = len(path)
+    soft_ellipse(862, 884, 78, 26, (122, 74, 52), 0.22, 1.3)
+    for idx, (x, y) in enumerate(path):
+        t = idx / max(1, n - 1)
+        rad = (40 - 15 * t) * S
+        col = cream
+        if t > 0.52:
+            band = int((t - 0.52) * 14)
+            if band % 2 == 0:
+                col = ginger
+        if t > 0.93:
+            col = ginger
+        disc_fill(x * S, y * S, rad, shade(col, 0.97), 1.0, soft=0.10)
+    # tail fur strokes
+    for _ in range(220):
+        idx = rng.randrange(n)
+        x, y = path[idx]
+        ang = rng.uniform(0, math.tau)
+        rr = rng.uniform(0, 26)
+        sx = x + math.cos(ang) * rr * 0.7
+        sy = y + math.sin(ang) * rr * 0.7
+        ln = rng.uniform(5, 11)
+        dx = rng.uniform(-0.4, 0.4); dy = 1.0
+        dl = math.hypot(dx, dy)
+        polyline([(sx, sy), (sx + dx / dl * ln, sy + dy / dl * ln)], 1.6,
+                 (255, 250, 236) if rng.random() < 0.5 else (238, 220, 186), 0.16, 0.5)
+
+
+# ---------------------------------------------------------------- torso
+def draw_torso():
+    cream_sh = (232, 208, 172)
+    # shoulders (small, low, in soft shadow so they read as body, not lumps)
+    ellipse_fill(312, 668, 82, 58, cream_sh, 1.0)
+    ellipse_fill(702, 662, 82, 58, cream_sh, 1.0)
+    soft_ellipse(312, 680, 70, 34, (196, 164, 120), 0.20, 1.3)
+    soft_ellipse(702, 674, 70, 34, (196, 164, 120), 0.20, 1.3)
+    # basket interior shadow crescents
+    soft_ellipse(512, 702, 296, 44, (110, 74, 40), 0.5, 1.1)
+    # chest fluff with a soft zigzag lower edge
+    white = (253, 244, 226)
+    ybot_tab = []
+    for x in range(W):
+        xa = x / S
+        tri = abs(((xa - 330) / 40.0) % 2.0 - 1.0)
+        ybot_tab.append(718 + 5 * tri)
+    for yy in range(598 * S, 742 * S):
+        y = yy / S
+        wdt = 118 + 62 * min(1.0, max(0.0, (y - 600) / 120.0))
+        iwdt = 1.0 / wdt
+        row = rows[yy]
+        x0 = int((505 - wdt) * S); x1 = int((505 + wdt) * S)
+        top_sh = 0.90 + 0.10 * min(1.0, max(0.0, (y - 640) / 60.0))
+        u = ((x0 / S) - 505) * iwdt
+        du = 0.5 * iwdt
+        for x in range(max(0, x0), min(W, x1 + 1)):
+            ybot = ybot_tab[x]
+            uu = u
+            u += du
+            if y > ybot + 1.5:
+                continue
+            f = top_sh * (1.0 - 0.10 * uu * uu)
+            # gentle shadow gathering just above the rim line
+            edge_d = ybot - y
+            if edge_d < 18:
+                f *= 0.92 + 0.08 * (edge_d / 18.0)
+            aa = (ybot - y) / 3.0 + 0.5
+            aa = 1.0 if aa > 1 else 0.0 if aa < 0 else aa
+            i = x * 3
+            ia = 1.0 - aa
+            row[i] = int(row[i] * ia + white[0] * f * aa)
+            row[i + 1] = int(row[i + 1] * ia + white[1] * f * aa)
+            row[i + 2] = int(row[i + 2] * ia + white[2] * f * aa)
+    # chest fur strokes (vertical, crossing the lower edge a little)
+    for _ in range(1500):
+        x = rng.uniform(345, 665)
+        y = rng.uniform(618, 728)
+        wdt = 118 + 62 * min(1.0, max(0.0, (y - 600) / 120.0))
+        if abs(x - 505) > wdt - 6:
+            continue
+        ln = rng.uniform(7, 16)
+        dx = rng.uniform(-0.18, 0.18)
+        col = (255, 252, 242) if rng.random() < 0.5 else (236, 224, 196)
+        polyline([(x, y), (x + dx * ln, y + ln)], 1.7, col, 0.16, 0.5)
+
+
+# ---------------------------------------------------------------- head
+HEAD_PIVOT = (500.0, 600.0)
+HEAD_ANG = math.radians(-9.5)
+HC, HS = math.cos(HEAD_ANG), math.sin(HEAD_ANG)
+
+
+def h2s(hx, hy):
+    dx = hx - HEAD_PIVOT[0]; dy = hy - HEAD_PIVOT[1]
+    return (HEAD_PIVOT[0] + dx * HC - dy * HS, HEAD_PIVOT[1] + dx * HS + dy * HC)
+
+
+def patch_edge(hx):
+    """Lower boundary of the ginger forehead patch (tufted, not a helmet)."""
+    base = 296 + 42 * math.sin((hx - 200) / 600.0 * math.pi)
+    bumps = [(268, 13, 15), (318, 19, 17), (372, -10, 13), (420, 22, 18),
+             (470, -12, 14), (516, 20, 17), (566, -11, 13), (612, 18, 16),
+             (662, -9, 12), (706, 14, 15), (748, 10, 13)]
+    y = base + 2.6 * math.sin(hx / 13.0) + 1.6 * math.sin(hx / 5.7)
+    for (bx, depth, wid) in bumps:
+        y += depth * math.exp(-((hx - bx) / wid) ** 2)
+    return y
+
+
+def head_q(hx, hy):
+    """Min normalized ellipse distance over the head silhouette union."""
+    u = (hx - 500) * 0.003333; v = (hy - 430) * 0.003731
+    q = u * u + v * v
+    u = (hx - 330) * 0.008475; v = (hy - 518) * 0.010417
+    ql = u * u + v * v
+    u = (hx - 676) * 0.008929; v = (hy - 510) * 0.010870
+    qr = u * u + v * v
+    return min(q, ql, qr)
+
+
+PATCH = [patch_edge(float(x)) for x in range(1025)]
+
+
+def ear_q(hx, hy, cx, cy, rx, ry, rot):
+    dx = hx - cx; dy = hy - cy
+    cs = math.cos(rot); sn = math.sin(rot)
+    lx = dx * cs + dy * sn
+    ly = -dx * sn + dy * cs
+    return (lx / rx) ** 2 + (ly / ry) ** 2, lx, ly
+
+
+FIB = []
+for _ab in range(128):
+    _ang = _ab / 128.0 * math.tau
+    FIB.append([1.0 + 0.07 * math.sin(_ang * 42 + (_rb / 24.0) * 9.0)
+                + 0.05 * math.sin(_ang * 17 - (_rb / 24.0) * 5.0) for _rb in range(24)])
+
+
+def eye_color(hx, hy, ex, ey, side):
+    """Return (r,g,b,a) for the eye at head-space point, or None."""
+    nx = (hx - ex) * 0.016129
+    ny = (hy - ey) * 0.013333
+    q = nx * nx + ny * ny
+    if q > 1.10:
+        return None
+    # sclera with a warm lower shadow
+    cr, cg, cb = 255.0, 253.0, 248.0
+    if ny < -0.45:
+        cr *= 0.94; cg *= 0.94; cb *= 0.94
+    if ny > 0.35:
+        t = (ny - 0.35) * 0.5
+        cr += (238 - cr) * t; cg += (222 - cg) * t; cb += (200 - cb) * t
+    # iris (gaze up-left toward the feather)
+    px, py = ex - 11, ey - 15
+    ix = (hx - px) * 0.017544
+    iy = (hy - py) * 0.015385
+    iq = ix * ix + iy * iy
+    if iq < 1.0:
+        ir = math.sqrt(iq)
+        if ir < 0.42:
+            t = ir / 0.42
+            cr = 87 + (31 - 87) * t; cg = 201 + (143 - 201) * t; cb = 143 + (107 - 143) * t
+        elif ir < 0.86:
+            t = (ir - 0.42) / 0.44
+            cr = 31 + (15 - 31) * t; cg = 143 + (92 - 143) * t; cb = 107 + (74 - 107) * t
+        else:
+            t = (ir - 0.86) / 0.14
+            cr = 15 + (7 - 15) * t; cg = 92 + (51 - 92) * t; cb = 74 + (42 - 74) * t
+        ab = int((math.atan2(iy, ix) + math.pi) * 20.3718) & 127
+        rb = int(ir * 24.0)
+        if rb > 23:
+            rb = 23
+        fib = FIB[ab][rb]
+        cr *= fib; cg *= fib; cb *= fib
+        # pupil
+        ux = (hx - px) * 0.03125
+        uy = (hy - py) * 0.025641
+        if ux * ux + uy * uy < 1.0:
+            sheen = 0.5 + 0.5 * max(0.0, -uy)
+            cr = 10 + (26 - 10) * 0.35 * sheen
+            cg = 18 + (38 - 18) * 0.35 * sheen
+            cb = 16 + (34 - 16) * 0.35 * sheen
+        # highlights
+        ddx = hx - (px - 15); ddy = hy - (py - 21)
+        d2 = ddx * ddx + ddy * ddy
+        if d2 < 225:
+            t = (15 - math.sqrt(d2)) / 4.0 + 0.35
+            t = 1.0 if t > 1 else t
+            cr += (255 - cr) * t; cg += (255 - cg) * t; cb += (255 - cb) * t
+        ddx = hx - (px + 17); ddy = hy - (py + 19)
+        d2 = ddx * ddx + ddy * ddy
+        if d2 < 36:
+            t = (6 - math.sqrt(d2)) / 2.0
+            t = (1.0 if t > 1 else t) * 0.85
+            cr += (255 - cr) * t; cg += (255 - cg) * t; cb += (255 - cb) * t
+    # upper lid: fur overlap makes the eye almond-shaped
+    if ny < -0.60:
+        t = (-ny - 0.60) / 0.40
+        t = (1.0 if t > 1 else t) * 0.92
+        cr += (250 - cr) * t; cg += (239 - cg) * t; cb += (214 - cb) * t
+    # lid line + soft lash flick
+    if 0.86 < q < 1.10 and ny < -0.10:
+        t = 1.0 - abs(q - 0.98) / 0.12
+        if t > 0:
+            t *= 0.85
+            cr += (107 - cr) * t; cg += (66 - cg) * t; cb += (38 - cb) * t
+    lx = (hx - (ex + side * 56)) * 0.083333
+    ly = (hy - (ey - 26)) * 0.2
+    if lx * lx + ly * ly < 1.0 and ny < -0.2:
+        cr += (107 - cr) * 0.55; cg += (66 - cg) * 0.55; cb += (38 - cb) * 0.55
+    # lower lid shadow
+    if 0.88 < q < 1.02 and ny > 0.55:
+        cr += (214 - cr) * 0.35; cg += (178 - cg) * 0.35; cb += (150 - cb) * 0.35
+    a = 0.5 + (1.0 - q) * 16.0
+    a = 1.0 if a > 1 else 0.0 if a < 0 else a
+    return (cr, cg, cb, a)
+
+
+def _quad_interval(a, b, c, lo, hi):
+    """Interval of x with a x^2 + b x + c <= 0, clipped to [lo, hi]."""
+    if a < 1e-12:
+        return None
+    disc = b * b - 4 * a * c
+    if disc < 0:
+        return None
+    sq = math.sqrt(disc)
+    x_lo = (-b - sq) / (2 * a)
+    x_hi = (-b + sq) / (2 * a)
+    if x_hi < lo or x_lo > hi:
+        return None
+    return (max(lo, x_lo), min(hi, x_hi))
 
 
 def draw_head():
-    cap = [cap_edge(xx / S) for xx in range(W)]
-    y0 = int((HCY - HRY - 24) * S); y1 = int((HCY + HRY * 1.18) * S)
-    fr, fg, fb = FUR
-    sr, sg, sb = FUR_SH
-    gr0, gg0, gb0 = GINGER
-    dr0, dg0, db0 = GINGER_D
-    sqrt = math.sqrt
-    for yy in range(y0, y1):
-        y = yy / S
-        widen = 1.0 + 0.08 * math.exp(-(((y - 565.0) / 125.0) ** 2))
-        rx_eff = HRX * widen
-        dy = (y - HCY) / HRY
-        if dy > 0:
-            dy = dy * (1.0 - 0.13 * dy * dy)
-        dy2 = dy * dy
-        if dy2 > 1.04:
+    # ears: (cx, cy, rx, ry, cos, sin, 1/rx, 1/ry); left upright, right flopped
+    ears = []
+    for (ecx, ecy, erx, ery, erot) in ((348, 200, 74, 116, -0.32), (682, 238, 76, 108, 0.80)):
+        ears.append((ecx, ecy, erx, ery, math.cos(erot), math.sin(erot), 1.0 / erx, 1.0 / ery))
+    # screen bbox of tilted head (authoring coords)
+    corners = [h2s(150, 60), h2s(860, 60), h2s(150, 740), h2s(860, 740)]
+    xs = [c[0] for c in corners]; ys = [c[1] for c in corners]
+    sx_lo, sx_hi = min(xs), max(xs)
+    x0 = max(0, int(sx_lo * S)); x1 = min(W - 1, int(sx_hi * S))
+    y0 = max(0, int(min(ys) * S)); y1 = min(H - 1, int(max(ys) * S))
+    pivx, pivy = HEAD_PIVOT
+    B = HC; D = -HS
+    hx_step = B * 0.5; hy_step = D * 0.5
+    # silhouette ellipses as quadratics in sx (hx = B*sx + A, hy = D*sx + C):
+    # q = alpha*sx^2 + beta*sx + gamma, stepped incrementally per pixel
+    ells = []
+    for (ecx, ecy, irx, iry) in ((500, 430, 0.003333, 0.003731),
+                                 (330, 518, 0.008475, 0.010417),
+                                 (676, 510, 0.008929, 0.010870)):
+        pu = B * irx; pv = D * iry
+        ells.append((ecx, ecy, irx, iry, pu, pv, pu * pu + pv * pv))
+    vg_step = hy_step * 0.001887
+    for cy in range(y0, y1 + 1):
+        sy = cy / S
+        row = rows[cy]
+        dy = sy - pivy
+        A = pivx * (1.0 - HC) + dy * HS
+        C = pivy + pivx * HS + dy * HC
+        # row intervals where head/ears can appear (hx = B*sx + A, hy = D*sx + C)
+        ivs = []
+        ear_ivs = []
+        for (ecx, ecy, erx, ery, lim) in ((500, 430, 300, 268, 1.05),
+                                          (330, 518, 118, 96, 1.05),
+                                          (676, 510, 112, 92, 1.05)):
+            p = B / erx; qq = (A - ecx) / erx
+            r_ = D / ery; s_ = (C - ecy) / ery
+            iv = _quad_interval(p * p + r_ * r_, 2 * (p * qq + r_ * s_), qq * qq + s_ * s_ - lim, sx_lo, sx_hi)
+            if iv:
+                ivs.append(iv)
+        for (ecx, ecy, erx, ery, ecs, esn, ierx, iery) in ears:
+            p = (B * ecs + D * esn) * ierx
+            qq = ((A - ecx) * ecs + (C - ecy) * esn) * ierx
+            r_ = (-B * esn + D * ecs) * iery
+            s_ = (-(A - ecx) * esn + (C - ecy) * ecs) * iery
+            iv = _quad_interval(p * p + r_ * r_, 2 * (p * qq + r_ * s_), qq * qq + s_ * s_ - 1.08, sx_lo, sx_hi)
+            if iv:
+                ivs.append(iv)
+                ear_ivs.append((iv[0], iv[1], ecx, ecy, erx, ery, ecs, esn, ierx, iery))
+        if not ivs:
             continue
-        half = rx_eff * sqrt(max(0.0, 1.04 - dy2)) * S
-        xa = max(0, int(HCX * S - half)); xb = min(W, int(HCX * S + half) + 1)
-        base = yy * W * 3
-        step = 1.0 / (rx_eff * S)
-        dxn = (xa / S - HCX) / rx_eff
-        dy_pos = dy if dy > 0 else 0.0
-        light0 = 1.02 - 0.10 * dy_pos
-        for xx in range(xa, xb):
-            d = sqrt(dxn * dxn + dy2)
-            dxn += step
-            if d > 1.02:
-                continue
-            if d < 0.995:
-                a = 1.0
+        ivs.sort()
+        merged = [list(ivs[0])]
+        for lo, hi in ivs[1:]:
+            if lo <= merged[-1][1] + 1.0:
+                if hi > merged[-1][1]:
+                    merged[-1][1] = hi
             else:
-                t = (d - 0.995) * 50.0
-                if t > 1.0:
-                    t = 1.0
-                a = 1.0 - t * t * (3.0 - 2.0 * t)
-            if a <= 0.003:
-                continue
-            light = light0 - 0.16 * d
-            if d > 0.90:
-                t = (d - 0.90) * 10.0
-                if t > 1.0:
-                    t = 1.0
-                light -= 0.09 * t * t * (3.0 - 2.0 * t)
-            if light > 1.0:
-                light = 1.0
-            sh = (1.0 - light) * 0.55
-            r = int(fr * light + sr * sh)
-            g = int(fg * light + sg * sh)
-            b = int(fb * light + sb * sh)
-            edge_y = cap[xx]
-            if y < edge_y - 5.0:
-                capk = 1.0
-            elif y > edge_y + 5.0:
-                capk = 0.0
-            else:
-                t = (y - edge_y + 5.0) * 0.1
-                capk = 1.0 - t * t * (3.0 - 2.0 * t)
-            if capk > 0.0:
-                gl = 1.0 - 0.13 * d
-                if d > 0.90:
-                    t = (d - 0.90) * 10.0
-                    if t > 1.0:
-                        t = 1.0
-                    gl -= 0.07 * t * t * (3.0 - 2.0 * t)
-                gsh = (1.0 - gl) * 0.6
-                gr = int(gr0 * gl + dr0 * gsh)
-                gg = int(gg0 * gl + dg0 * gsh)
-                gb = int(gb0 * gl + db0 * gsh)
-                if capk >= 1.0:
-                    r, g, b = gr, gg, gb
-                else:
-                    r = int(r * (1 - capk) + gr * capk)
-                    g = int(g * (1 - capk) + gg * capk)
-                    b = int(b * (1 - capk) + gb * capk)
-            i = base + xx * 3
-            if a >= 0.999:
-                buf[i] = r; buf[i + 1] = g; buf[i + 2] = b
-            else:
-                ia = 1.0 - a
-                buf[i] = int(buf[i] * ia + r * a)
-                buf[i + 1] = int(buf[i + 1] * ia + g * a)
-                buf[i + 2] = int(buf[i + 2] * ia + b * a)
-    # tabby stripes on the cap: short, slanted, uneven
-    for (sx, ln, lean) in [(458, 30, -5), (512, 38, 2), (566, 27, 6)]:
-        ey = cap_edge(sx)
-        stroke_bez((sx + lean, ey - ln - 16), (sx + lean * 0.4, ey - ln * 0.55),
-                   (sx, ey - 13), 6, TABBY, 0.36)
-    # faint cheek stripes, curving down
-    for sgn in (-1, 1):
-        cx = HCX + sgn * 252
-        for k in range(2):
-            yy = 528 + k * 32
-            stroke_bez((cx, yy), (cx + sgn * 24, yy + 10),
-                       (cx + sgn * 44, yy + 26), 5, (222, 168, 118), 0.22)
+                merged.append([lo, hi])
+        for (lo, hi) in merged:
+            cx0 = max(x0, int(math.ceil(lo * S)))
+            cx1 = min(x1, int(math.floor(hi * S)))
+            sx = cx0 / S
+            hx = B * sx + A
+            hy = D * sx + C
+            # initialise incremental quadratics at sx
+            qs = []
+            for (ecx, ecy, irx, iry, pu, pv, alpha) in ells:
+                qu = (A - ecx) * irx; qv = (C - ecy) * iry
+                beta = 2 * (pu * qu + pv * qv)
+                gamma = qu * qu + qv * qv
+                qs.append([alpha * sx * sx + beta * sx + gamma,
+                           alpha * (sx + 0.25) + 0.5 * beta, 0.5 * alpha])
+            qu = A - 330; qv = C - 260
+            beta = 2 * (B * qu + D * qv)
+            gamma = qu * qu + qv * qv
+            d2 = sx * sx + beta * sx + gamma
+            id2 = (sx + 0.25) + 0.5 * beta
+            vg = (hy - 170) * 0.001887
+            for cx in range(cx0, cx1 + 1):
+                if hx < 140 or hx > 870 or hy < 50 or hy > 750:
+                    hx += hx_step; hy += hy_step; sx += 0.5
+                    for e in qs:
+                        e[0] += e[1]; e[1] += e[2]
+                    d2 += id2; id2 += 0.5; vg += vg_step
+                    continue
+                r = g = b = 0.0
+                a = 0.0
+                # ---- ears (behind head), tips tapered; only inside ear row-intervals
+                for (elo, ehi, ecx, ecy, erx, ery, ecs, esn, ierx, iery) in ear_ivs:
+                    if sx < elo or sx > ehi:
+                        continue
+                    edx = hx - ecx; edy = hy - ecy
+                    lx = edx * ecs + edy * esn
+                    ly = -edx * esn + edy * ecs
+                    rx_eff = erx * (1.0 + 0.42 * ly * iery) if ly < 0 else erx
+                    u = lx / rx_eff; v = ly * iery
+                    q = u * u + v * v
+                    if q < 1.08:
+                        v01 = 0.5 + v * 0.5
+                        v01 = 0.0 if v01 < 0 else 1.0 if v01 > 1 else v01
+                        cr = 246 - 37 * v01; cg = 172 - 54 * v01; cb = 92 - 50 * v01
+                        iu = lx * ierx * 1.923; iv2 = (ly - 10) * iery * 1.667
+                        qi = iu * iu + iv2 * iv2
+                        if qi < 1.0:
+                            cr = 246 - 8 * qi; cg = 168 - 22 * qi; cb = 187 - 19 * qi
+                            w = 0.4 - qi * 0.4
+                            if w > 0:
+                                cr += (250 - cr) * w; cg += (190 - cg) * w; cb += (200 - cb) * w
+                        ea = 0.5 + (1.0 - q) * 18.0
+                        ea = 1.0 if ea > 1 else 0.0 if ea < 0 else ea
+                        if ea > a:
+                            r, g, b, a = cr, cg, cb, ea
+                # ---- head base (silhouette q from incremental quadratics)
+                q = qs[0][0]
+                if qs[1][0] < q:
+                    q = qs[1][0]
+                if qs[2][0] < q:
+                    q = qs[2][0]
+                if q < 1.05:
+                    vgc = vg
+                    vgc = 0.0 if vgc < 0 else 1.0 if vgc > 1 else vgc
+                    vgc *= 0.75
+                    cr = 253 - 11 * vgc; cg = 243 - 19 * vgc; cb = 222 - 30 * vgc
+                    lw = 1.0 - d2 * 0.000003698
+                    lw = 0.32 * lw if lw > 0 else 0.0
+                    cr += (255 - cr) * lw; cg += (250 - cg) * lw; cb += (236 - cb) * lw
+                    if q > 0.86:
+                        f = 1.0 - 0.10 * (q - 0.86) * 7.142857
+                        cr *= f; cg *= f; cb *= f
+                    if hy < 362:
+                        pe = PATCH[int(hx)] if 0 <= hx < 1025 else 300.0
+                    else:
+                        pe = -1.0
+                    if hy < pe + 6:
+                        pv = (hy - 150) * 0.004545
+                        pv = 0.0 if pv < 0 else 1.0 if pv > 1 else pv
+                        gr = 246 - 14 * pv; gg = 172 - 25 * pv; gb = 92 - 29 * pv
+                        lw2 = lw * 0.7
+                        gr += (255 - gr) * lw2; gg += (236 - gg) * lw2; gb += (205 - gb) * lw2
+                        t = (pe - hy) * 0.142857 + 0.5
+                        t = 0.0 if t < 0 else 1.0 if t > 1 else t
+                        cr += (gr - cr) * t; cg += (gg - cg) * t; cb += (gb - cb) * t
+                        # broken, tapered, slightly fanned tabby forehead lines
+                        if 240 < hy < 328 and 440 < hx < 562:
+                            wdt = 4.2 * (0.55 + 0.45 * math.sin((hy - 240) / 88.0 * math.pi))
+                            for (tx, per, slant) in ((450, 13, -0.07), (500, 16, 0.0), (550, 14, 0.07)):
+                                if int((hy - 240) // per) % 2 == 0 and abs(hx - (tx + (hy - 240) * slant)) < wdt:
+                                    cr += (209 - cr) * 0.26
+                                    cg += (118 - cg) * 0.26
+                                    cb += (42 - cb) * 0.26
+                    ha = 0.5 + (1.0 - q) * 26.0
+                    ha = 1.0 if ha > 1 else 0.0 if ha < 0 else ha
+                    if ha >= a:
+                        r, g, b, a = cr, cg, cb, ha
+                    # blush (soft)
+                    if 510 < hy < 585:
+                        for (bx, by) in ((330, 548), (672, 540)):
+                            if abs(hx - bx) < 58 and abs(hy - by) < 31:
+                                nx = (hx - bx) * 0.017241; ny = (hy - by) * 0.032258
+                                bq = nx * nx + ny * ny
+                                if bq < 1.0:
+                                    t = 0.27 * (1.0 - bq) * (1.0 - 0.4 * bq)
+                                    r += (246 - r) * t; g += (158 - g) * t; b += (168 - b) * t
+                # ---- eyes
+                if hy > 355:
+                    for (ex, ey, side) in ((398, 455, -1), (606, 448, 1)):
+                        if -85 < hx - ex < 85 and -100 < hy - ey < 100:
+                            ec = eye_color(hx, hy, ex, ey, side)
+                            if ec is not None and ec[3] > 0:
+                                t = ec[3]
+                                r += (ec[0] - r) * t; g += (ec[1] - g) * t; b += (ec[2] - b) * t
+                                if t > a:
+                                    a = t
+                # ---- nose (rounded triangle)
+                if 466 < hx < 538 and 512 < hy < 588:
+                    ny = (hy - 518) * 0.027778
+                    if 0 <= ny <= 1.12:
+                        hw = 24 * (1.0 - 0.5 * min(1.0, ny) ** 1.3) + 2.5
+                        ddx = abs(hx - 501)
+                        if ddx < hw:
+                            t = min(1.0, (hw - ddx) / 5.0 + 0.3) * min(1.0, (1.12 - ny) / 0.24 + 0.25) * min(1.0, ny / 0.10 + 0.35)
+                            t = min(1.0, t)
+                            nr = 247 - 14.4 * ny; ng = 156 - 39.2 * ny; nb = 178 - 28 * ny
+                            hd2 = (hx - 492) * (hx - 492) + (hy - 528) * (hy - 528)
+                            if hd2 < 81:
+                                w = (9 - math.sqrt(hd2)) / 9.0 * 0.8
+                                nr += (255 - nr) * w; ng += (226 - ng) * w; nb += (233 - nb) * w
+                            r += (nr - r) * t; g += (ng - g) * t; b += (nb - b) * t
+                # ---- mouth + blep
+                if 458 < hx < 546 and 572 < hy < 624:
+                    u = (hx - 501) * 0.055556; v = (hy - 593) * 0.117647
+                    mq = u * u + v * v
+                    if mq < 1.0:
+                        t = 0.85 * min(1.0, (1.0 - mq) * 3 + 0.4)
+                        r += (138 - r) * t; g += (74 - g) * t; b += (82 - b) * t
+                    for (mx, my) in ((485, 581), (518, 581)):
+                        dd = math.sqrt((hx - mx) * (hx - mx) + (hy - my) * (hy - my))
+                        if abs(dd - 15.5) < 2.8 and hy >= my:
+                            r += (122 - r) * 0.85; g += (74 - g) * 0.85; b += (58 - b) * 0.85
+                    u = (hx - 501) * 0.0625; v = (hy - 604) * 0.076923
+                    tq = u * u + v * v
+                    if tq < 1.0:
+                        t = min(1.0, (1.0 - tq) * 3 + 0.5)
+                        tv = min(1.0, (hy - 595) / 18.0)
+                        tr = 250 - 10 * tv; tg = 170 - 42 * tv; tb = 186 - 30 * tv
+                        if abs(hx - 501) < 1.6 and hy > 597:
+                            tr *= 0.88; tg *= 0.88; tb *= 0.88
+                        r += (tr - r) * t; g += (tg - g) * t; b += (tb - b) * t
+                if a > 0.003:
+                    i = cx * 3
+                    ia = 1.0 - a
+                    row[i] = int(row[i] * ia + r * a)
+                    row[i + 1] = int(row[i + 1] * ia + g * a)
+                    row[i + 2] = int(row[i + 2] * ia + b * a)
+                hx += hx_step; hy += hy_step; sx += 0.5
+                for e in qs:
+                    e[0] += e[1]; e[1] += e[2]
+                d2 += id2; id2 += 0.5; vg += vg_step
 
 
-def draw_fur_texture(rng):
-    eye_zones = [(398, 482, 95), (626, 474, 95), (512, 612, 100)]
-    drawn = 0
+def head_fur_strokes():
+    light = (255, 252, 240)
+    dark = (240, 221, 188)
+    glight = (250, 186, 110)
+    gdark = (216, 128, 50)
+    placed = 0
     tries = 0
-    while drawn < 480 and tries < 6000:
+    while placed < 4100 and tries < 30000:
         tries += 1
-        x = rng.uniform(HCX - HRX, HCX + HRX)
-        y = rng.uniform(HCY - HRY, HCY + HRY)
-        d, _ = head_d(x, y)
-        if d > 0.96:
+        hx = rng.uniform(200, 800)
+        hy = rng.uniform(160, 700)
+        if head_q(hx, hy) > 0.94:
             continue
-        bad = False
-        for (ex, ey, er) in eye_zones:
-            if (x - ex) ** 2 + (y - ey) ** 2 < er * er:
-                bad = True
-                break
-        if bad:
+        # keep eyes/nose/mouth clear
+        if abs(hx - 398) < 78 and abs(hy - 455) < 92:
             continue
-        ln = rng.uniform(6, 11)
-        lean = (x - HCX) * 0.10
-        on_cap = y < cap_edge(x)
-        col = (210, 126, 58) if on_cap else (232, 198, 152)
-        stroke_line((x, y), (x + lean * 0.06, y + ln), 1.8, col, 0.055)
-        drawn += 1
-
-
-def draw_face_base():
-    # muzzle
-    ellipse(512, 620, 140, 82, (255, 250, 240), 0.72, soft=26)
-    # blush
-    ellipse(322, 594, 60, 32, (250, 168, 168), 0.38, soft=30)
-    ellipse(702, 588, 60, 32, (250, 168, 168), 0.38, soft=30)
-
-
-def draw_eye(cx, cy, outer_sign):
-    # warm glow under the eye
-    ellipse(cx, cy + 66, 74, 30, (246, 186, 96), 0.30, soft=26)
-    # sclera
-    ellipse(cx, cy, 67, 82, (255, 252, 246), 1.0, soft=2.5)
-    # iris, gaze shifted up-right toward the butterfly
-    ix, iy = cx + 6, cy - 5
-    # iris gradient painted per-pixel for a clean rim
-    x0 = int((ix - 64) * S); x1 = int((ix + 64) * S)
-    y0 = int((iy - 82) * S); y1 = int((iy + 82) * S)
-    for yy in range(y0, y1):
-        y = yy / S
-        base = yy * W * 3
-        for xx in range(x0, x1):
-            x = xx / S
-            d = math.sqrt(((x - ix) / 60.0) ** 2 + ((y - iy) / 76.0) ** 2)
-            if d > 1.03:
-                continue
-            a = 1.0 - smooth(0.97, 1.02, d)
-            if a <= 0.003:
-                continue
-            if d < 0.55:
-                k = d / 0.55
-                r = int(255 + (243 - 255) * k)
-                g = int(219 + (172 - 219) * k)
-                b = int(116 + (62 - 116) * k)
-            else:
-                k = (d - 0.55) / 0.45
-                r = int(243 + (146 - 243) * k)
-                g = int(172 + (82 - 172) * k)
-                b = int(62 + (30 - 62) * k)
-            # light pooling low in the iris
-            pool = clamp(1.0 - abs(y - (iy + 34)) / 46.0) * 0.18
-            r = int(r + (255 - r) * pool)
-            g = int(g + (226 - g) * pool)
-            b = int(b + (140 - b) * pool)
-            i = base + xx * 3
-            ia = 1.0 - a
-            buf[i] = int(buf[i] * ia + r * a)
-            buf[i + 1] = int(buf[i + 1] * ia + g * a)
-            buf[i + 2] = int(buf[i + 2] * ia + b * a)
-    # pupil, shifted a little further toward the butterfly
-    px_, py_ = ix + 5, iy - 6
-    ellipse(px_, py_, 30, 45, (26, 17, 12), 1.0, soft=2.5)
-    # highlights
-    ellipse(px_ - 16, py_ - 25, 15, 19, (255, 255, 255), 0.98, soft=3)
-    ellipse(px_ + 13, py_ + 22, 6.5, 8, (255, 255, 255), 0.9, soft=2.5)
-    ellipse(px_ - 25, py_ + 8, 4, 5, (255, 246, 220), 0.7, soft=2)
-    # upper lid line + lash flick growing out of the lid's outer end
-    stroke_arc(cx, cy, 67, 82, math.pi * 1.08, math.pi * 1.92, 6.5,
-               (120, 72, 44), 0.9)
-    ex = cx + outer_sign * 64
-    ey = cy - 21
-    stroke_bez((ex, ey), (ex + outer_sign * 13, ey - 11),
-               (ex + outer_sign * 23, ey - 14), 5, (120, 72, 44), 0.9)
-    # soft lower lid hint
-    stroke_arc(cx, cy, 65, 80, math.pi * 0.18, math.pi * 0.82, 3.5,
-               (206, 150, 108), 0.4)
-
-
-def draw_nose_mouth():
-    # nose: rounded triangle from two ellipses
-    ellipse(512, 590, 27, 17, PINK_D, 1.0, soft=2.5, color2=PINK)
-    ellipse(512, 602, 15, 12, PINK_D, 1.0, soft=2.5, color2=PINK)
-    ellipse(503, 585, 8, 5, (255, 255, 255), 0.85, soft=2.5)
-    # mouth: small w
-    stroke_arc(491, 614, 21, 17, math.pi * 0.08, math.pi * 0.92, 5,
-               (150, 90, 78), 0.95)
-    stroke_arc(533, 614, 21, 17, math.pi * 0.08, math.pi * 0.92, 5,
-               (150, 90, 78), 0.95)
-    # blep: little tongue below the mouth
-    ellipse(512, 650, 17, 21, PINK_D, 1.0, soft=2.5, color2=(253, 183, 197))
-    stroke_line((512, 638), (512, 660), 3, (232, 120, 148), 0.7)
-    ellipse(506, 644, 5, 8, (255, 255, 255), 0.55, soft=2)
+        if abs(hx - 606) < 78 and abs(hy - 448) < 92:
+            continue
+        if abs(hx - 501) < 40 and 505 < hy < 625:
+            continue
+        # flow field: spread on forehead, down on cheeks, down at chin
+        if hy < 330:
+            dx = (hx - 500) / 300.0 * 0.9
+            dy = 1.0
+        elif hy > 560:
+            dx = (hx - 500) / 300.0 * 0.35
+            dy = 1.0
+        else:
+            dx = (hx - 500) / 300.0 * 0.55
+            dy = 1.0
+        dl = math.hypot(dx, dy)
+        jit = rng.uniform(-0.24, 0.24)
+        cj = math.cos(jit); sj = math.sin(jit)
+        dx, dy = (dx * cj - dy * sj) / dl, (dx * sj + dy * cj) / dl
+        ln = rng.uniform(6, 13)
+        ex = hx + dx * ln + rng.uniform(-1.5, 1.5)
+        ey = hy + dy * ln
+        in_patch = hy < patch_edge(hx)
+        if in_patch:
+            col = glight if rng.random() < 0.5 else gdark
+        else:
+            col = light if rng.random() < 0.55 else dark
+        p0 = h2s(hx, hy); p1 = h2s(ex, ey)
+        polyline([p0, p1], rng.uniform(1.4, 2.2), col, rng.uniform(0.08, 0.17), 0.55)
+        placed += 1
+    # strokes crossing the patch edge, so it reads as fur, not a cap
+    for _ in range(500):
+        hx = rng.uniform(230, 772)
+        pe = patch_edge(hx)
+        off = rng.uniform(-9, 9)
+        hy = pe + off
+        if head_q(hx, hy) > 0.96:
+            continue
+        ln = rng.uniform(6, 12)
+        dx = rng.uniform(-0.25, 0.25)
+        if off > 0:
+            col = gdark if rng.random() < 0.6 else glight
+        else:
+            col = light if rng.random() < 0.6 else dark
+        p0 = h2s(hx, hy); p1 = h2s(hx + dx * ln, hy + ln)
+        polyline([p0, p1], rng.uniform(1.4, 2.1), col, rng.uniform(0.14, 0.24), 0.55)
+    # cheek tuft flicks along silhouette
+    for _ in range(240):
+        side = rng.choice((-1, 1))
+        a = math.radians(rng.uniform(20, 58))
+        hx = 500 + side * 300 * math.sin(a)
+        hy = 430 + 268 * math.cos(a) * rng.uniform(0.55, 0.95)
+        if head_q(hx, hy) > 1.02:
+            continue
+        dx = side * rng.uniform(0.5, 0.9); dy = rng.uniform(0.5, 1.0)
+        dl = math.hypot(dx, dy)
+        ln = rng.uniform(7, 14)
+        p0 = h2s(hx, hy); p1 = h2s(hx + dx / dl * ln, hy + dy / dl * ln)
+        polyline([p0, p1], 1.8, (252, 242, 218), 0.35, 0.5)
 
 
 def draw_whiskers():
-    for sgn in (-1, 1):
-        ox = HCX + sgn * 58
-        # (origin y, control lift, end lift, length): fanned and curved
-        rows = [(596, -34, -52, 205), (612, 5, 9, 222), (628, 26, 44, 198)]
-        for (oy, cl, el, ln) in rows:
-            stroke_bez((ox, oy), (ox + sgn * ln * 0.45, oy + cl),
-                       (ox + sgn * ln, oy + el), 3.4,
-                       (255, 255, 255), 0.62, taper=0.6)
+    defs = [
+        ((438, 548), (362, 528), (284, 542)),
+        ((440, 562), (358, 562), (278, 586)),
+        ((442, 576), (368, 596), (298, 630)),
+        ((564, 548), (642, 526), (724, 538)),
+        ((562, 562), (646, 560), (730, 582)),
+        ((560, 576), (638, 594), (712, 626)),
+    ]
+    for (p0, p1, p2) in defs:
+        pts = [h2s(x, y) for (x, y) in curve_pts(p0, p1, p2, 26)]
+        polyline([(x + 1.2, y + 1.6) for (x, y) in pts], 2.0, (190, 170, 150), 0.18, 0.5)
+        polyline(pts, 2.1, (255, 255, 252), 0.82, 0.45)
 
 
-def blanket_top(x):
-    return 782.0 + 7.0 * math.sin(x * 0.010 + 0.4)
+def draw_rim_light():
+    col = (255, 217, 160)
+    for k in range(90):
+        a = math.radians(-52 + k * 1.25)
+        hx = 500 + 296 * math.sin(a)
+        hy = 430 - 264 * math.cos(a)
+        sx, sy = h2s(hx, hy)
+        stamp(sx * S, sy * S, 5.2 * S / 2, col, 0.26, 0.7)
+    for k in range(60):
+        a = math.radians(-46 + k * 1.5)
+        hx = 500 + 297 * math.sin(a)
+        hy = 430 - 265 * math.cos(a)
+        sx, sy = h2s(hx, hy)
+        stamp(sx * S, sy * S, 2.4 * S / 2, col, 0.42, 0.6)
+    # right ear outer edge
+    for k in range(40):
+        t = k / 40.0
+        a = math.radians(-30 + t * 130)
+        hx = 682 + 74 * math.sin(a)
+        hy = 238 - 106 * math.cos(a)
+        sx, sy = h2s(hx, hy)
+        stamp(sx * S, sy * S, 2.2 * S / 2, col, 0.32, 0.6)
 
 
-def draw_blanket():
-    base_c = (252, 227, 218)
-    deep_c = (241, 206, 199)
-    tops = [blanket_top(xx / S) for xx in range(W)]
-    t_min = min(tops); t_max = max(tops)
-    for yy in range(int((t_min - 6) * S), H):
-        y = yy / S
-        k = clamp((y - 782.0) / 242.0)
-        r = int(base_c[0] + (deep_c[0] - base_c[0]) * k)
-        g = int(base_c[1] + (deep_c[1] - base_c[1]) * k)
-        b = int(base_c[2] + (deep_c[2] - base_c[2]) * k)
-        base = yy * W * 3
-        if y > t_max + 3.0:
-            buf[base:base + W * 3] = bytes((r, g, b)) * W
+# ---------------------------------------------------------------- paws
+def draw_rim_paw():
+    cream = (252, 242, 220)
+    soft_ellipse(348, 748, 62, 20, (120, 80, 46), 0.28, 1.3)
+    ellipse_fill(348, 702, 68, 36, cream, 1.0)
+    ellipse_fill(348, 738, 58, 33, shade(cream, 0.985), 1.0)
+    ellipse_fill(344, 690, 42, 15, (255, 252, 242), 0.35)
+    for tx in (326, 348, 370):
+        pts = curve_pts((tx, 726), (tx + 2, 736), (tx, 746), 10)
+        polyline(pts, 2.0, (206, 178, 146), 0.45, 0.5)
+    for _ in range(170):
+        x = rng.uniform(292, 404); y = rng.uniform(678, 762)
+        if ((x - 348) / 64) ** 2 + ((y - 704) / 34) ** 2 > 1 and ((x - 348) / 55) ** 2 + ((y - 736) / 32) ** 2 > 1:
             continue
-        for xx in range(W):
-            a = smooth(tops[xx] - 3.0, tops[xx] + 3.0, y)
-            if a <= 0.003:
+        ln = rng.uniform(5, 10)
+        polyline([(x, y), (x + rng.uniform(-1, 1), y + ln)], 1.5,
+                 (255, 252, 240) if rng.random() < 0.5 else (240, 222, 190), 0.15, 0.5)
+
+
+def draw_reaching_paw():
+    cream = (253, 244, 224)
+    # shadow on basket + rug
+    soft_ellipse(748, 892, 118, 34, (110, 70, 44), 0.30, 1.3)
+    soft_ellipse(730, 852, 96, 60, (120, 80, 46), 0.16, 1.3)
+    # arm: tapered discs along a bezier from chest to pad
+    path = curve_pts((648, 656), (716, 706), (742, 786), 40)
+    n = len(path)
+    for idx, (x, y) in enumerate(path):
+        t = idx / max(1, n - 1)
+        rad = (54 - 9 * t) * S
+        disc_fill(x * S, y * S, rad, shade(cream, 0.99), 1.0, soft=0.08)
+    # two faint ginger bands on the upper arm (tabby hint, kept subtle)
+    for (bt, ba) in ((0.10, 0.17), (0.30, 0.13)):
+        idx = min(n - 1, int(bt * n))
+        x, y = path[idx]
+        disc_fill(x * S, (y - 18) * S, 36 * S, (238, 160, 80), ba, soft=0.85)
+    # pad
+    pcx, pcy, prx, pry = 752, 806, 106, 97
+    iprx = 1.0 / prx; ipry = 1.0 / pry
+    for yy in range(int((pcy - pry) * S), int((pcy + pry) * S) + 1):
+        y = yy / S
+        ny = (y - pcy) * ipry
+        hw = prx * math.sqrt(max(0.0, 1 - ny * ny))
+        row = rows[yy]
+        for xx in range(int((pcx - hw) * S), int((pcx + hw) * S) + 1):
+            x = xx / S
+            nx = (x - pcx) * iprx
+            q = nx * nx + ny * ny
+            f = 1.02 - 0.07 * max(0.0, ny) - 0.05 * max(0.0, nx)
+            cr = cream[0] * f; cg = cream[1] * f; cb = cream[2] * f
+            ldx = x - 706; ldy = y - 756
+            lw = 0.3 * max(0.0, 1.0 - (ldx * ldx + ldy * ldy) / 36100.0)
+            cr += (255 - cr) * lw; cg += (251 - cg) * lw; cb += (240 - cb) * lw
+            aa = 0.5 + (1.0 - q) * 20.0
+            aa = 1.0 if aa > 1 else 0.0 if aa < 0 else aa
+            i = xx * 3
+            ia = 1.0 - aa
+            row[i] = 255 if (v := int(row[i] * ia + cr * aa)) > 255 else v
+            row[i + 1] = 255 if (v := int(row[i + 1] * ia + cg * aa)) > 255 else v
+            row[i + 2] = 255 if (v := int(row[i + 2] * ia + cb * aa)) > 255 else v
+    # toe beans
+    beans = [(672, 758, 24, 29), (726, 741, 27, 32), (781, 741, 27, 32), (834, 760, 23, 28)]
+    for (bx, by, brx, bry) in beans:
+        ibrx = 1.0 / brx; ibry = 1.0 / bry
+        for yy in range(int((by - bry) * S), int((by + bry) * S) + 1):
+            y = yy / S
+            ny = (y - by) * ibry
+            row = rows[yy]
+            for xx in range(int((bx - brx) * S), int((bx + brx) * S) + 1):
+                x = xx / S
+                nx = (x - bx) * ibrx
+                q = nx * nx + ny * ny
+                if q > 1.05:
+                    continue
+                t = 0.35 + ny * 0.4 + q * 0.3
+                t = 1.0 if t > 1 else t
+                cr = 249 - 18 * t; cg = 170 - 58 * t; cb = 188 - 42 * t
+                hd2 = (x - (bx - 7)) * (x - (bx - 7)) + (y - (by - 9)) * (y - (by - 9))
+                if hd2 < 64:
+                    w = (8 - math.sqrt(hd2)) / 8.0 * 0.75
+                    cr += (255 - cr) * w; cg += (230 - cg) * w; cb += (236 - cb) * w
+                aa = 0.5 + (1.0 - q) * 18.0
+                aa = 1.0 if aa > 1 else 0.0 if aa < 0 else aa
+                i = xx * 3
+                ia = 1.0 - aa
+                row[i] = int(row[i] * ia + cr * aa)
+                row[i + 1] = int(row[i + 1] * ia + cg * aa)
+                row[i + 2] = int(row[i + 2] * ia + cb * aa)
+    # main pad: two close lobes give a natural heart top, no hard notch
+    mbx, mby = 748, 826
+    for yy in range(int((mby - 36) * S), int((mby + 36) * S) + 1):
+        y = yy / S
+        row = rows[yy]
+        for xx in range(int((mbx - 64) * S), int((mbx + 64) * S) + 1):
+            x = xx / S
+            u1 = (x - 733) * 0.033333; v1 = (y - 826) * 0.030303
+            u2 = (x - 763) * 0.033333; v2 = (y - 826) * 0.030303
+            q = min(u1 * u1 + v1 * v1, u2 * u2 + v2 * v2)
+            if q > 1.05:
                 continue
-            i = base + xx * 3
-            if a >= 0.999:
-                buf[i] = r; buf[i + 1] = g; buf[i + 2] = b
-            else:
-                ia = 1.0 - a
-                buf[i] = int(buf[i] * ia + r * a)
-                buf[i + 1] = int(buf[i + 1] * ia + g * a)
-                buf[i + 2] = int(buf[i + 2] * ia + b * a)
-    # soft shadow under the chin
-    ellipse(512, 814, 270, 44, (196, 148, 132), 0.20, soft=34)
-    # knit V stitches in rows, low contrast
-    yy = 830.0
-    row = 0
-    while yy < 1006:
-        x = 14.0 + (26.0 if row % 2 else 0.0)
-        col = 0
-        while x < 1020:
-            va = 0.30 + 0.05 * ((row + col) % 3)
-            stroke_line((x - 11, yy - 9), (x, yy + 8), 4.5,
-                        (233, 192, 186), va)
-            stroke_line((x + 11, yy - 9), (x, yy + 8), 4.5,
-                        (233, 192, 186), va)
-            stroke_line((x - 11, yy - 5), (x, yy + 11), 3.5,
-                        (255, 247, 241), 0.38)
-            stroke_line((x + 11, yy - 5), (x, yy + 11), 3.5,
-                        (255, 247, 241), 0.38)
-            x += 52
-            col += 1
-        yy += 44
-        row += 1
-    # bright top edge
-    pts = [(x, blanket_top(x)) for x in range(0, 1025, 16)]
-    for j in range(len(pts) - 1):
-        stroke_line(pts[j], pts[j + 1], 6, (255, 250, 244), 0.75)
+            ny = (y - mby) * 0.030303
+            t = 0.35 + ny * 0.4 + q * 0.3
+            t = 1.0 if t > 1 else t
+            cr = 249 - 18 * t; cg = 170 - 58 * t; cb = 188 - 42 * t
+            hd2 = (x - 738) * (x - 738) + (y - 816) * (y - 816)
+            if hd2 < 121:
+                w = (11 - math.sqrt(hd2)) / 11.0 * 0.7
+                cr += (255 - cr) * w; cg += (230 - cg) * w; cb += (236 - cb) * w
+            aa = 0.5 + (1.0 - q) * 18.0
+            aa = 1.0 if aa > 1 else 0.0 if aa < 0 else aa
+            i = xx * 3
+            ia = 1.0 - aa
+            row[i] = int(row[i] * ia + cr * aa)
+            row[i + 1] = int(row[i + 1] * ia + cg * aa)
+            row[i + 2] = int(row[i + 2] * ia + cb * aa)
+    # fur strokes on arm + pad rim
+    for _ in range(600):
+        t = rng.random()
+        idx = min(n - 1, int(t * n))
+        x, y = path[idx]
+        ang = rng.uniform(0, math.tau)
+        rr = rng.uniform(0, 40)
+        sx = x + math.cos(ang) * rr; sy = y + math.sin(ang) * rr * 0.8
+        ln = rng.uniform(5, 11)
+        polyline([(sx, sy), (sx + rng.uniform(-2, 2), sy + ln)], 1.5,
+                 (255, 252, 240) if rng.random() < 0.5 else (240, 222, 190), 0.14, 0.5)
 
 
-def draw_left_paw():
-    ellipse(298, 826, 106, 28, (196, 148, 132), 0.24, soft=20)
-    ellipse(298, 810, 104, 42, FUR_SH, 1.0, soft=3, color2=(255, 243, 222))
-    for tx in [240, 298, 356]:
-        ellipse(tx, 788, 30, 20, FUR_SH, 1.0, soft=3,
-                color2=(255, 244, 224))
-    ellipse(298, 820, 88, 26, (250, 228, 198), 0.5, soft=16)
-    for tx in [269, 298, 327]:
-        stroke_bez((tx, 790), (tx + 2, 799), (tx + 1, 808), 3.6,
-                   (214, 164, 120), 0.55)
-    ellipse(268, 796, 26, 9, (255, 255, 255), 0.3, soft=8)
-
-
-def draw_right_paw():
-    cx, cy = 735.0, 748.0
-    ellipse(cx + 6, cy + 92, 112, 30, (196, 148, 132), 0.22, soft=22)
-    # fur base of the raised paw, with toe bumps along the top
-    ellipse(cx, cy, 104, 96, FUR_SH, 1.0, soft=3, color2=(255, 243, 222))
-    for (tx, ty) in [(668, 700), (709, 678), (761, 678), (802, 700)]:
-        ellipse(tx, ty, 31, 36, FUR_SH, 1.0, soft=3, color2=(255, 244, 224))
-    ellipse(cx, cy + 20, 90, 76, (250, 226, 196), 0.5, soft=26)
-    # toe beans on the upper arc, kept apart with fur gaps
-    beans = [(668, 702, -0.5), (709, 680, -0.18), (761, 680, 0.18),
-             (802, 702, 0.5)]
-    for (bx, by, rot) in beans:
-        ellipse(bx, by, 24, 30, PINK_D, 1.0, soft=2.5, rot=rot, color2=PINK)
-        ellipse(bx - 7, by - 11, 6, 8, (255, 255, 255), 0.75, soft=2)
-    # main pad: one rounded pad, notch pressed into its top centre
-    ellipse(cx, cy + 22, 46, 36, PINK_D, 1.0, soft=2.5, color2=PINK)
-    ellipse(cx, cy - 9, 13, 11, (250, 233, 205), 1.0, soft=3)
-    ellipse(cx - 15, cy + 12, 9, 7, (255, 255, 255), 0.55, soft=2.5)
-    # soft fur shading low on the paw
-    ellipse(cx, cy + 78, 70, 22, (226, 186, 146), 0.35, soft=16)
-
-
-def draw_yarn():
-    cx, cy, r = 148.0, 916.0, 56.0
-    ellipse(cx + 4, cy + 50, 58, 14, (196, 148, 132), 0.22, soft=12)
-    ellipse(cx, cy, r, r, (226, 116, 144), 1.0, soft=2.5,
-            color2=(248, 168, 188))
-    # diagonal curved wraps at varied angles, clipped to the ball
-    wraps = [(0.5, 0.92, -10), (1.15, 0.8, 8), (-0.35, 1.0, 2),
-             (0.9, 0.7, -22), (1.7, 0.85, 18), (-0.9, 0.75, -4)]
-    for (rot, squish, off) in wraps:
+# ---------------------------------------------------------------- feather toy
+def draw_feather():
+    base = (210, 244)
+    string = curve_pts((70, -6), (108, 98), base, 40)
+    polyline(string, 2.4, (122, 92, 66), 0.9, 0.4)
+    feathers = [
+        (-0.52, (143, 208, 184), (95, 184, 148)),
+        (0.0, (246, 177, 122), (238, 143, 90)),
+        (0.52, (244, 154, 138), (232, 116, 104)),
+    ]
+    for (rot, c_top, c_bot) in feathers:
+        cx = base[0] + math.sin(rot) * 74
+        cy = base[1] - math.cos(rot) * 74
         cs = math.cos(rot); sn = math.sin(rot)
-        steps = 80
-        for i in range(steps + 1):
-            ang = (i / steps) * math.pi * 2.0
-            lx = (r - 7) * math.cos(ang)
-            ly = (r - 10) * math.sin(ang) * squish + off * 0.3
-            x = cx + lx * cs - ly * sn
-            y = cy + lx * sn + ly * cs
-            if (x - cx) ** 2 + (y - cy) ** 2 <= (r - 3) ** 2:
-                stamp(x, y, 2.6, (212, 92, 124), 0.85)
-    for (rot, squish, off) in [(0.75, 0.88, 4), (1.45, 0.78, -14)]:
-        cs = math.cos(rot); sn = math.sin(rot)
-        steps = 80
-        for i in range(steps + 1):
-            ang = (i / steps) * math.pi * 2.0
-            lx = (r - 12) * math.cos(ang)
-            ly = (r - 15) * math.sin(ang) * squish + off * 0.3
-            x = cx + lx * cs - ly * sn
-            y = cy + lx * sn + ly * cs
-            if (x - cx) ** 2 + (y - cy) ** 2 <= (r - 3) ** 2:
-                stamp(x, y, 2.2, (255, 205, 218), 0.75)
-    ellipse(cx - 20, cy - 24, 12, 8, (255, 255, 255), 0.35, soft=7)
-    # loose string curving up to tuck under the left paw
-    stroke_bez((cx + 46, cy - 34), (cx + 96, cy - 84), (238, 824),
-               4.5, (226, 116, 144), 0.9)
-    # a small curl resting on the blanket
-    stroke_bez((cx + 44, cy + 30), (cx + 88, cy + 58), (cx + 128, cy + 40),
-               4, (226, 116, 144), 0.8)
-    stroke_arc(cx + 128, cy + 32, 12, 9, 0.2, math.pi * 1.7, 4,
-               (226, 116, 144), 0.8)
+        for yy in range(int((cy - 110) * S), int((cy + 110) * S) + 1):
+            y = yy / S
+            row = rows[yy]
+            dy = y - cy
+            for xx in range(int((cx - 66) * S), int((cx + 66) * S) + 1):
+                x = xx / S
+                dx = x - cx
+                lx = dx * cs + dy * sn
+                ly = -dx * sn + dy * cs
+                taper = 1.0 - 0.35 * max(0.0, ly * 0.010638)
+                u = lx / (14.5 * taper)
+                v = ly * 0.010638
+                q = u * u + v * v
+                if q > 1.05:
+                    continue
+                t = 0.5 + ly * 0.005319
+                t = 0.0 if t < 0 else 1.0 if t > 1 else t
+                cr = c_top[0] + (c_bot[0] - c_top[0]) * t
+                cg = c_top[1] + (c_bot[1] - c_top[1]) * t
+                cb = c_top[2] + (c_bot[2] - c_top[2]) * t
+                alx = lx if lx >= 0 else -lx
+                barb = 1.0 + 0.09 * math.sin((ly + alx * 1.7) / 4.2)
+                cr *= barb; cg *= barb; cb *= barb
+                if alx < 1.6:
+                    cr *= 0.82; cg *= 0.82; cb *= 0.82
+                aa = 0.5 + (1.0 - q) * 16.0
+                aa = (1.0 if aa > 1 else 0.0 if aa < 0 else aa) * 0.96
+                i = xx * 3
+                ia = 1.0 - aa
+                row[i] = 255 if (v := int(row[i] * ia + cr * aa)) > 255 else v
+                row[i + 1] = 255 if (v := int(row[i + 1] * ia + cg * aa)) > 255 else v
+                row[i + 2] = 255 if (v := int(row[i + 2] * ia + cb * aa)) > 255 else v
+    # fluffy down at the feather base
+    soft_ellipse(210, 236, 30, 18, (255, 248, 232), 0.40, 1.3)
+    soft_ellipse(198, 226, 20, 13, (255, 248, 232), 0.30, 1.3)
+    soft_ellipse(224, 226, 20, 13, (255, 248, 232), 0.30, 1.3)
+    # gold bell
+    ellipse_fill(210, 248, 12, 11, (232, 184, 92), 1.0)
+    ellipse_fill(206, 244, 5, 4, (255, 236, 180), 0.85)
+    polyline([(201, 252), (210, 255), (219, 252)], 1.8, (160, 118, 52), 0.8, 0.4)
 
 
-def draw_butterfly():
-    cx, cy = 742.0, 150.0
-    # soft shadow on the ear
-    ellipse(cx + 8, cy + 22, 44, 16, (170, 105, 60), 0.20, soft=12)
-    lav = (186, 168, 236)
-    lav_d = (152, 130, 216)
-    ellipse(cx - 26, cy - 16, 36, 21, lav_d, 0.96, soft=2.5, rot=0.6,
-            color2=lav)
-    ellipse(cx + 26, cy - 16, 36, 21, lav_d, 0.96, soft=2.5, rot=-0.6,
-            color2=lav)
-    ellipse(cx - 20, cy + 14, 27, 16, lav_d, 0.96, soft=2.5, rot=-0.45,
-            color2=lav)
-    ellipse(cx + 20, cy + 14, 27, 16, lav_d, 0.96, soft=2.5, rot=0.45,
-            color2=lav)
-    for (dx, dy) in [(-34, -22), (34, -22), (-20, -10), (20, -10),
-                     (-24, 14), (24, 14)]:
-        ellipse(cx + dx, cy + dy, 4.5, 4.5, (255, 255, 255), 0.9, soft=1.5)
-    ellipse(cx, cy + 2, 7.5, 23, (72, 62, 94), 1.0, soft=2)
-    ellipse(cx, cy - 22, 7.5, 7.5, (72, 62, 94), 1.0, soft=2)
-    stroke_bez((cx - 3, cy - 26), (cx - 16, cy - 42), (cx - 28, cy - 44),
-               3, (72, 62, 94), 0.95)
-    stroke_bez((cx + 3, cy - 26), (cx + 16, cy - 42), (cx + 28, cy - 44),
-               3, (72, 62, 94), 0.95)
-    ellipse(cx - 29, cy - 44, 3.5, 3.5, (72, 62, 94), 1.0, soft=1.2)
-    ellipse(cx + 29, cy - 44, 3.5, 3.5, (72, 62, 94), 1.0, soft=1.2)
+# ---------------------------------------------------------------- output
+def _fields_int(row, npix):
+    """Pack an RGB row into a big int: one 64-bit field per pixel, each
+    channel in its own 16-bit lane (R bits 0-15, G 16-31, B 32-47)."""
+    buf = bytearray(npix * 8)
+    mv = memoryview(buf)
+    src = memoryview(bytes(row))
+    mv[0::8] = src[0::3]
+    mv[2::8] = src[1::3]
+    mv[4::8] = src[2::3]
+    return int.from_bytes(buf, "little")
 
 
-def draw_sparkles():
-    spots = [(176, 252, 11), (862, 330, 9), (896, 566, 8), (118, 512, 7),
-             (660, 84, 7)]
-    for (sx, sy, sr) in spots:
-        stroke_line((sx - sr, sy), (sx + sr, sy), 3.2, (255, 255, 255), 0.5)
-        stroke_line((sx, sy - sr), (sx, sy + sr), 3.2, (255, 255, 255), 0.5)
-        ellipse(sx, sy, 3, 3, (255, 252, 230), 0.85, soft=1.5)
+def _fields_bytes(v, npix, stride):
+    """Inverse of _fields_int: low byte of each channel lane -> RGB bytes.
+    stride=8 takes every field; stride=16 takes every second field."""
+    b = v.to_bytes(npix * 8, "little")
+    out = bytearray((npix * 8 // stride) * 3)
+    mv = memoryview(out)
+    src = memoryview(b)
+    mv[0::3] = src[0::stride]
+    mv[1::3] = src[2::stride]
+    mv[2::3] = src[4::stride]
+    return bytes(out)
+
+
+_ROUND = int.from_bytes(bytes((2, 0, 2, 0, 2, 0, 0, 0)) * 2048, "little")
+_GUARD = int.from_bytes(bytes((0, 1, 0, 1, 0, 1, 0, 0)) * 1024, "little")
+_MASK1024 = (1 << (64 * 1024)) - 1
 
 
 def downsample():
-    out = bytearray(1024 * 1024 * 3)
-    stride = W * 3
-    b = buf
-    o = out
+    """2x2 box average via SWAR big-int arithmetic (channel sums stay
+    inside their 16-bit lanes, so no cross-channel carries)."""
+    out = [bytearray(1024 * 3) for _ in range(1024)]
     for y in range(1024):
-        i0 = (2 * y) * stride
-        i1 = i0 + stride
-        j = y * 3072
-        for _ in range(1024):
-            o[j] = (b[i0] + b[i0 + 3] + b[i1] + b[i1 + 3]) >> 2
-            o[j + 1] = (b[i0 + 1] + b[i0 + 4] + b[i1 + 1] + b[i1 + 4]) >> 2
-            o[j + 2] = (b[i0 + 2] + b[i0 + 5] + b[i1 + 2] + b[i1 + 5]) >> 2
-            i0 += 6
-            i1 += 6
-            j += 3
+        v = _fields_int(rows[2 * y], 2048) + _fields_int(rows[2 * y + 1], 2048)
+        hsum = v + (v >> 64)
+        avg = (hsum + _ROUND) >> 2
+        out[y][:] = _fields_bytes(avg, 2048, 16)
     return out
 
 
-def write_png(path, px):
+_ABS = bytes(min(i, 256 - i) for i in range(256))
+
+
+def _filt_score(fb):
+    return sum(fb.translate(_ABS))
+
+
+def write_png(img, path):
     raw = bytearray()
-    rowlen = 1024 * 3
+    prev_v = 0
     for y in range(1024):
-        raw.append(0)
-        raw += px[y * rowlen:(y + 1) * rowlen]
+        line = bytes(img[y])
+        v = _fields_int(line, 1024)
+        sub = _fields_bytes((v + _GUARD) - ((v << 64) & _MASK1024), 1024, 8)
+        up = _fields_bytes((v + _GUARD) - prev_v, 1024, 8)
+        prev_v = v
+        best_ft, best_fb = 0, line
+        best_sc = _filt_score(line)
+        sc = _filt_score(sub)
+        if sc < best_sc:
+            best_ft, best_fb, best_sc = 1, sub, sc
+        sc = _filt_score(up)
+        if sc < best_sc:
+            best_ft, best_fb = 2, up
+        raw.append(best_ft)
+        raw.extend(best_fb)
+    comp = zlib.compress(bytes(raw), 6)
 
     def chunk(tag, data):
         c = struct.pack(">I", len(data)) + tag + data
-        c += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        return c
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    ihdr = struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0)
-    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-           + chunk(b"IEND", b""))
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", comp)
+    png += chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
     return len(png)
 
 
 def main():
-    rng = random.Random(20261206)
-    fill_bg()
-    draw_ears()
+    t0 = time.time()
+    draw_background()
+    draw_rug()
+    draw_basket_body()
+    draw_rim(front_only=False)
+    draw_tail()
+    draw_torso()
     draw_head()
-    draw_fur_texture(rng)
-    draw_face_base()
-    draw_eye(398, 480, -1)
-    draw_eye(626, 472, 1)
-    draw_nose_mouth()
+    head_fur_strokes()
     draw_whiskers()
-    draw_blanket()
-    draw_left_paw()
-    draw_right_paw()
-    draw_yarn()
-    draw_butterfly()
-    draw_sparkles()
-    px = downsample()
+    draw_rim_light()
+    # chin shadow on chest
+    soft_ellipse(502, 706, 152, 30, (150, 112, 78), 0.24, 1.4)
+    draw_rim(front_only=True)
+    # soft shadow where the chest fluff meets the rim
+    soft_ellipse(512, 734, 190, 18, (120, 80, 46), 0.16, 1.3)
+    draw_rim_paw()
+    draw_bow()
+    draw_reaching_paw()
+    draw_feather()
+    img = downsample()
     out = os.environ.get("ENTRY_OUT")
     if out:
-        write_png(out, px)
+        n = write_png(img, out)
+        print(f"wrote {out} {n} bytes in {time.time() - t0:.1f}s", file=sys.stderr)
         return
     try:
-        os.makedirs("/output", exist_ok=True)
-        write_png("/output/entry.png", px)
+        n = write_png(img, "/output/entry.png")
+        print(f"wrote /output/entry.png {n} bytes in {time.time() - t0:.1f}s", file=sys.stderr)
     except OSError:
-        write_png("./entry.png", px)
+        n = write_png(img, "./entry.png")
+        print(f"wrote ./entry.png {n} bytes in {time.time() - t0:.1f}s", file=sys.stderr)
 
 
 if __name__ == "__main__":
